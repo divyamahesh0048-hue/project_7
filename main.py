@@ -174,6 +174,27 @@ mark{background:var(--marker);color:var(--ink);padding:0 .12em;border-radius:2px
 [data-testid="stFileUploader"] section{background:#F8FAFC;border-color:#B8C7DA;}
 [data-testid="stFileUploader"] section:hover{background:#EFF6FF;border-color:#2563EB;}
 [data-testid="stChatInput"]:focus-within{box-shadow:0 0 0 3px #2563EB20;}
+/* GitHub-like repository home: quiet white surfaces, thin borders, compact rows. */
+:root{--paper:#FFFFFF;--surface:#FFFFFF;--ink:#1F2328;--muted:#59636E;--rule:#D1D9E0;--accent:#1F883D;--accent-soft:#DAFBE1;}
+.stApp{background:#FFFFFF!important;color:#1F2328!important;}
+.block-container{max-width:1440px;padding:1rem clamp(1rem,5.8vw,5rem) 5rem;}
+[data-testid="stSidebar"]{background:#F6F8FA!important;border-right:1px solid #D1D9E0!important;}
+.brand:before{background:#1F883D;box-shadow:none;border-radius:7px;}
+.workspace-header,.panel-card,.src{border-radius:6px;box-shadow:none;}
+.workspace-header{border-top:1px solid #D1D9E0;}
+.stButton>button,.stDownloadButton>button{border-radius:6px;box-shadow:none;}
+.stButton>button[kind="primary"],button[data-testid="stBaseButton-primary"]{background:#1F883D;border-color:#1F883D;box-shadow:none;}
+.stButton>button[kind="primary"]:hover,button[data-testid="stBaseButton-primary"]:hover{background:#1A7F37;border-color:#1A7F37;}
+.repo-toolbar{display:flex;align-items:center;gap:.65rem;flex-wrap:wrap;margin:.25rem 0 1rem;}
+.repo-heading{font:600 1.45rem/1.3 var(--sans);letter-spacing:-.025em;margin:.2rem 0 .9rem;}
+.repo-table{border:1px solid #D1D9E0;border-radius:7px;overflow:hidden;margin:.35rem 0 1.25rem;background:#fff;}
+.repo-row{display:grid;grid-template-columns:minmax(180px,1.15fr) minmax(160px,1.5fr) minmax(90px,.45fr);gap:1rem;align-items:center;padding:.65rem .85rem;border-bottom:1px solid #D8DEE4;font-size:.9rem;min-height:42px;}
+.repo-row:last-child{border-bottom:0}.repo-row.head{background:#F6F8FA;font-weight:600;}
+.repo-file{color:#0969DA;font-weight:500;overflow-wrap:anywhere}.repo-message,.repo-time{color:#59636E;}
+.repo-about{border-top:1px solid #D8DEE4;padding:.2rem 0 1rem;margin-top:.2rem;}
+.repo-about h3{font-size:1rem;margin:.2rem 0 .8rem}.repo-about p{color:#59636E;font-size:.9rem;line-height:1.55;}
+.repo-stat{padding:.6rem 0;border-bottom:1px solid #D8DEE4;color:#59636E;font-size:.88rem;}
+@media(max-width:760px){.repo-row{grid-template-columns:1fr;gap:.15rem;padding:.7rem}.repo-row.head{display:none}}
 """
 st.markdown(f"<style>{CSS}</style>", unsafe_allow_html=True)
 
@@ -1016,6 +1037,29 @@ api_state = "connected" if ss.get("api_test", {}).get("ok") and ss.get("api_test
 api_text = "Groq connected" if api_state == "connected" else "Groq key needed" if not client else "Connection not tested"
 
 if page == "Dashboard":
+    # Repository-style workspace overview, matching the reference layout.
+    repo_main, repo_about = st.columns([5, 1.15], gap="large")
+    with repo_main:
+        st.markdown(f'<p class="repo-heading">{html.escape(ss.workspace)}</p>', unsafe_allow_html=True)
+        toolbar_a, toolbar_b, toolbar_c = st.columns([3.2, 1.15, 1], gap="small")
+        toolbar_a.text_input("Go to file", placeholder="Find a document...", key="repo_filter", label_visibility="collapsed")
+        toolbar_b.selectbox("Branch", ["main"], label_visibility="collapsed", key="repo_branch")
+        toolbar_c.button("＋ Add file", key="repo_add_file", use_container_width=True, on_click=lambda: setattr(ss, "nav_page", "My Documents"))
+        all_repo_docs = sorted(lib.docs.values(), key=lambda d: d.get("name", "").lower())
+        filter_text = ss.get("repo_filter", "").strip().lower()
+        visible_repo_docs = [d for d in all_repo_docs if filter_text in d.get("name", "").lower()]
+        if visible_repo_docs:
+            rows = ['<div class="repo-row head"><span>Name</span><span>Latest activity</span><span>Updated</span></div>']
+            for d in visible_repo_docs:
+                filename = html.escape(d.get("name", "Untitled"))
+                kind = html.escape(d.get("type", "file").upper())
+                rows.append(f'<div class="repo-row"><span class="repo-file">▤ &nbsp;{filename}</span><span class="repo-message">{kind} · {int(d.get("chunks", 0))} passages indexed</span><span class="repo-time">{html.escape(str(d.get("added", "Recently"))[:10])}</span></div>')
+            st.markdown('<div class="repo-table">'+''.join(rows)+'</div>', unsafe_allow_html=True)
+        else:
+            empty_text = "No files match your search." if all_repo_docs and filter_text else "This workspace is empty. Upload a document to get started."
+            st.markdown(f'<div class="repo-table"><div class="repo-row">{html.escape(empty_text)}</div></div>', unsafe_allow_html=True)
+    with repo_about:
+        st.markdown(f'<div class="repo-about"><h3>About</h3><p>Document workspace for {html.escape(ss.workspace)}.</p><div class="repo-stat">▣ &nbsp; Readme</div><div class="repo-stat">◉ &nbsp; Activity</div><div class="repo-stat">{len(lib.docs)} documents</div><div class="repo-stat">{total_chunks if "total_chunks" in locals() else sum(d.get("chunks",0) for d in lib.docs.values())} passages indexed</div></div>', unsafe_allow_html=True)
     pills = (f'<span class="workspace-pill">{html.escape(ss.workspace)}</span>'
              f'<span class="workspace-pill">{html.escape(active_model(ss.cfg))}</span>'
              f'<span class="workspace-pill {"good" if api_state == "connected" else "warn"}">{html.escape(api_text)}</span>'
