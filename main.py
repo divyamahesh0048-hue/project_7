@@ -153,6 +153,27 @@ mark{background:var(--marker);color:var(--ink);padding:0 .12em;border-radius:2px
   .document-preview{min-height:15rem;}.convo-head{align-items:flex-start;flex-direction:column;gap:.55rem;}
 }
 @media(prefers-reduced-motion:reduce){.stButton>button:hover,.stDownloadButton>button:hover{transform:none;}}
+/* Clean, repository-inspired workspace refresh. */
+:root{
+  --paper:#F6F8FA; --surface:#FFFFFF; --ink:#172B4D; --muted:#64748B; --rule:#D8E0EA;
+  --accent:#2563EB; --accent-soft:#EAF2FF; --marker:#FFF0A6; --danger:#B42318; --danger-soft:#FEF0EF;
+}
+.stApp{background:linear-gradient(180deg,#EFF6FF 0,#F6F8FA 19rem)!important;}
+[data-testid="stSidebar"]{background:#FFFFFF!important;border-right:1px solid #D8E0EA!important;}
+.brand:before{border-radius:9px;background:linear-gradient(145deg,#2563EB,#174EA6);box-shadow:0 4px 10px #2563EB30;}
+.workspace-header,.panel-card,.src{border-radius:12px;box-shadow:0 2px 8px #172B4D08;}
+.workspace-header{border-top:3px solid #2563EB;}
+.workspace-pill{background:#F8FAFC;}
+.document-preview,.meta-cell,.chat-surface{background:#F8FAFC;border-color:#E2E8F0;}
+.chat-surface [class*="st-key-user_"]{background:#EAF2FF;border:1px solid #D5E5FF;}
+.chat-surface [class*="st-key-assistant_"]{background:#FFFFFF;border:1px solid #E2E8F0;}
+.stButton>button,.stDownloadButton>button{border-radius:8px;}
+.stButton>button:hover,.stDownloadButton>button:hover{box-shadow:0 3px 10px #172B4D12;}
+.stButton>button[kind="primary"],button[data-testid="stBaseButton-primary"]{background:#2563EB;border-color:#2563EB;box-shadow:0 3px 9px #2563EB25;}
+.stButton>button[kind="primary"]:hover,button[data-testid="stBaseButton-primary"]:hover{background:#174EA6;border-color:#174EA6;}
+[data-testid="stFileUploader"] section{background:#F8FAFC;border-color:#B8C7DA;}
+[data-testid="stFileUploader"] section:hover{background:#EFF6FF;border-color:#2563EB;}
+[data-testid="stChatInput"]:focus-within{box-shadow:0 0 0 3px #2563EB20;}
 """
 st.markdown(f"<style>{CSS}</style>", unsafe_allow_html=True)
 
