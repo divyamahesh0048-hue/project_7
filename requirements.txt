@@ -1,6 +1,8 @@
 streamlit>=1.40
 google-genai
-groq
 numpy
 pypdf
 python-docx
+requests
+beautifulsoup4
+groq

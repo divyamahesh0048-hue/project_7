@@ -17,16 +17,22 @@ from __future__ import annotations
 import hashlib
 import html
 import io
+import ipaddress
 import json
 import math
 import os
 import re
+import socket
 import time
 import uuid
 import zipfile
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import quote, urljoin, urlparse
+
+import requests
+from bs4 import BeautifulSoup
 
 import numpy as np
 import streamlit as st
@@ -751,6 +757,85 @@ def regenerate() -> None:
     save_profile()
 
 
+class WebSource:
+    def __init__(self, name: str, url: str, text: str) -> None:
+        self.name = name
+        self.source_url = url
+        self._data = text.encode("utf-8")
+
+    def getvalue(self) -> bytes:
+        return self._data
+
+
+def _validate_web_url(url: str) -> str:
+    parsed = urlparse(url.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password:
+        raise ValueError("Enter a public http:// or https:// website link.")
+    try:
+        addresses = {ipaddress.ip_address(item[4][0]) for item in socket.getaddrinfo(parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80))}
+    except OSError as exc:
+        raise ValueError("Could not find that website. Check the link and try again.") from exc
+    if not addresses or any(not address.is_global for address in addresses):
+        raise ValueError("Only publicly accessible website links can be indexed.")
+    return parsed.geturl()
+
+
+def fetch_web_source(raw_url: str) -> WebSource:
+    url = raw_url.strip()
+    headers = {"User-Agent": "DocPilotAI/1.0 (public webpage indexing)"}
+    for _ in range(6):
+        url = _validate_web_url(url)
+        with requests.get(url, headers=headers, timeout=(5, 20), allow_redirects=False, stream=True) as response:
+            if response.is_redirect or response.is_permanent_redirect:
+                target = response.headers.get("Location")
+                if not target:
+                    raise ValueError("The website returned an invalid redirect.")
+                url = urljoin(url, target)
+                continue
+            response.raise_for_status()
+            content_type = response.headers.get("Content-Type", "").lower()
+            if not ("text/html" in content_type or "text/plain" in content_type):
+                raise ValueError("That link does not point to a readable HTML or text webpage.")
+            data = bytearray()
+            for block in response.iter_content(16384):
+                data.extend(block)
+                if len(data) > 2 * 1024 * 1024:
+                    raise ValueError("The webpage is larger than the 2 MB indexing limit.")
+            final_url = response.url
+        soup = BeautifulSoup(bytes(data), "html.parser")
+        title = soup.title.get_text(" ", strip=True) if soup.title else urlparse(final_url).netloc
+        for tag in soup(["script", "style", "noscript", "svg", "iframe", "template", "nav", "footer"]):
+            tag.decompose()
+        body = soup.body or soup
+        text = "\n\n".join(line.strip() for line in body.get_text("\n").splitlines() if line.strip())
+        text = (f"Website: {title}\nURL: {final_url}\n\n{text}").strip()
+        if len(text) < 40:
+            raise ValueError("No readable page text was found at that link.")
+        return WebSource(f"{title or 'Website'} ({urlparse(final_url).netloc})", final_url, text)
+    raise ValueError("The website redirected too many times.")
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def search_wikipedia(name: str) -> list[str]:
+    response = requests.get(
+        "https://en.wikipedia.org/w/api.php",
+        params={"action": "query", "list": "search", "srsearch": name, "srlimit": 5,
+                "format": "json", "formatversion": 2},
+        headers={"User-Agent": "DocPilotAI/1.0 (name search)"}, timeout=(5, 15))
+    response.raise_for_status()
+    return [str(item["title"]) for item in response.json().get("query", {}).get("search", [])]
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def wikipedia_summary(title: str) -> dict:
+    slug = quote(title.replace(" ", "_"), safe="")
+    response = requests.get(
+        f"https://en.wikipedia.org/api/rest_v1/page/summary/{slug}",
+        headers={"User-Agent": "DocPilotAI/1.0 (name search)"}, timeout=(5, 15))
+    response.raise_for_status()
+    return response.json()
+
+
 def ingest(files, client, embedding_client=None) -> None:
     ss, lib = st.session_state, st.session_state.library
     cfg = ss.cfg
@@ -765,7 +850,8 @@ def ingest(files, client, embedding_client=None) -> None:
                 results.append(("warning", f"{f.name} is already in the library."))
                 bar.progress((fi + 1) / total_files, text=f"Skipped duplicate: {f.name}")
                 continue
-            pages = extract_pages(f.name, data)
+            source_url = getattr(f, "source_url", "")
+            pages = [(None, data.decode("utf-8", errors="replace"))] if source_url else extract_pages(f.name, data)
             bar.progress((fi + 0.28) / total_files, text=f"Preparing passages from {f.name}")
             chunks = chunk_pages(pages, cfg["chunk_size"], cfg["overlap"])
             if not chunks:
@@ -787,7 +873,8 @@ def ingest(files, client, embedding_client=None) -> None:
             for j, c in enumerate(chunks):
                 c.update(doc_id=doc_id, doc=f.name, idx=j, total=len(chunks))
             lib.add({"id": doc_id, "name": f.name, "hash": h, "chunks": len(chunks),
-                     "size": len(data), "type": Path(f.name).suffix.lower().lstrip("."),
+                     "size": len(data), "type": "webpage" if source_url else Path(f.name).suffix.lower().lstrip("."),
+                     "url": source_url or None,
                      "pages": len(pages) if Path(f.name).suffix.lower() == ".pdf" else None, "added": _now()},
                     chunks, vecs)
             results.append(("success", f"Added {f.name} with {len(chunks)} passages."))
@@ -811,6 +898,55 @@ def upload_panel(where: str, client, embedding_client=None) -> None:
         if st.button(f"Index {len(files)} document{'s' if len(files) != 1 else ''}",
                      key=f"add_{where}", type="primary", use_container_width=True):
             ingest(files, client, embedding_client)
+    url = st.text_input("Or add a public webpage link", key=f"web_url_{where}",
+                        placeholder="https://example.com/article")
+    if st.button("Index webpage", key=f"add_web_{where}", use_container_width=True):
+        if not url.strip():
+            st.warning("Paste a webpage link first.")
+        else:
+            try:
+                with st.spinner("Reading webpage and indexing its text..."):
+                    ingest([fetch_web_source(url)], client, embedding_client)
+            except Exception as e:
+                st.error(friendly_error(e))
+
+    st.markdown("**Or search a name**")
+    name_query = st.text_input("Name to look up", key=f"wiki_name_{where}",
+                               placeholder="e.g. A. P. J. Abdul Kalam")
+    if st.button("Search name", key=f"wiki_search_{where}", use_container_width=True):
+        if not name_query.strip():
+            st.warning("Enter a name to search.")
+        else:
+            try:
+                with st.spinner("Searching Wikipedia..."):
+                    matches = search_wikipedia(name_query.strip())
+                st.session_state[f"wiki_matches_{where}"] = matches
+                st.session_state[f"wiki_query_{where}"] = name_query.strip()
+                if not matches:
+                    st.info("No matching Wikipedia page was found.")
+            except Exception as e:
+                st.error(f"Could not search Wikipedia: {friendly_error(e)}")
+
+    matches = st.session_state.get(f"wiki_matches_{where}", [])
+    if matches:
+        title = st.selectbox("Choose the matching page", matches, key=f"wiki_choice_{where}")
+        try:
+            with st.spinner("Loading page details..."):
+                details = wikipedia_summary(title)
+            extract = str(details.get("extract", "")).strip()
+            thumbnail = details.get("thumbnail", {}).get("source")
+            page_url = (details.get("content_urls", {}).get("desktop", {}).get("page")
+                        or f"https://en.wikipedia.org/wiki/{quote(title.replace(' ', '_'), safe='')}")
+            st.markdown(f"### {details.get('title', title)}")
+            if thumbnail:
+                st.image(thumbnail, caption=details.get("title", title), use_container_width=True)
+            st.write(extract or "No short summary is available for this page.")
+            st.link_button("Open Wikipedia page", page_url, use_container_width=True)
+            if st.button("Add this page to chat library", key=f"wiki_add_{where}", use_container_width=True):
+                with st.spinner("Indexing Wikipedia page..."):
+                    ingest([fetch_web_source(page_url)], client, embedding_client)
+        except Exception as e:
+            st.error(f"Could not load that page: {friendly_error(e)}")
 
 
 def suggest_questions(client, allowed: set[str]) -> list[str]:
