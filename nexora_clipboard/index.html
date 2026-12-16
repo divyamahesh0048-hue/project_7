@@ -1,0 +1,42 @@
+﻿<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+*{box-sizing:border-box}body{margin:0;font:13px system-ui,Segoe UI,sans-serif;color:#655b8f}
+#paste{height:56px;border:1px dashed #c9bfff;border-radius:12px;background:#fbfaff;display:flex;align-items:center;justify-content:center;text-align:center;padding:8px;outline:none;cursor:text}
+#paste:focus,#paste.drag{border-color:#7049f7;background:#f1eeff;color:#4934a4}
+</style>
+</head>
+<body>
+<div id="paste" contenteditable="true" aria-label="Paste or drop an image">Click here, then paste an image (Ctrl+V) or drag one here</div>
+<script>
+const box=document.getElementById('paste');
+function send(type,payload){window.parent.postMessage({isStreamlitMessage:true,type:type,...payload},'*')}
+function resize(){send('streamlit:setFrameHeight',{height:64})}
+function readImage(file){
+  if(!file||!/^image\/(jpeg|png|webp)$/.test(file.type))return;
+  if(file.size>8*1024*1024){box.textContent='Image is larger than 8 MB.';return;}
+  const reader=new FileReader();
+  reader.onload=()=>{
+    const result=String(reader.result||'');
+    send('streamlit:setComponentValue',{value:{id:crypto.randomUUID?crypto.randomUUID():String(Date.now()),name:file.name||'pasted-image',mime:file.type,data:result}});
+    box.textContent='Image ready. Send your next message to analyze it.';
+    resize();
+  };
+  reader.readAsDataURL(file);
+}
+box.addEventListener('paste',event=>{
+  const items=Array.from((event.clipboardData||{}).items||[]);
+  const image=items.find(item=>item.kind==='file'&&item.type.startsWith('image/'));
+  if(image){event.preventDefault();readImage(image.getAsFile());}
+});
+box.addEventListener('dragover',event=>{event.preventDefault();box.classList.add('drag');});
+box.addEventListener('dragleave',()=>box.classList.remove('drag'));
+box.addEventListener('drop',event=>{event.preventDefault();box.classList.remove('drag');readImage(event.dataTransfer.files[0]);});
+window.addEventListener('message',event=>{if(event.data&&event.data.type==='streamlit:render')resize();});
+resize();
+</script>
+</body>
+</html>

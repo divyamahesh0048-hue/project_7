@@ -1,6 +1,6 @@
-# DocPilot AI
+# Nexora AI
 
-A Streamlit document assistant that can index files and public webpage links. It can also search Wikipedia by name and show the matching page summary and image.
+Nexora AI is a Streamlit assistant for text, images, audio, documents, and public webpages. It includes saved conversations, AI tools, Wikipedia search, and image generation. The app opens directly into a local workspace without a login page.
 
 ## Run locally
 
@@ -9,14 +9,16 @@ pip install -r requirements.txt
 streamlit run main.py
 ```
 
-Enter a Groq API key in the app sidebar to chat. A Gemini API key is optional and enables semantic embeddings.
+In **Settings**, add a Groq API key for text chat or a Gemini API key for Gemini text, image/audio analysis, embeddings, and image generation. Browser speech synthesis provides read-aloud.
 
-## Publish a shareable web app
+The workspace database is `nexora.sqlite3`; indexed uploads are stored under `marginalia_data`. Both are excluded from source control. Since there is no login, anyone who can access a deployed instance can use that instance?s workspace.
 
-This repository is ready to deploy with Streamlit Community Cloud:
+## Deploy
 
-1. Sign in at https://share.streamlit.io/ with the GitHub account that can access this repository.
-2. Choose **Create app** and select repository `divyamahesh0048-hue/project__5`, branch `main`, and main file path `main.py`.
-3. Choose an available app URL and deploy.
+Create a Streamlit Community Cloud app from this repository, branch `main`, and file `main.py`. Add provider API keys through the deployment secrets settings. Local database and file storage are not shared between app instances.
 
-The app link appears after Streamlit finishes deploying. Do not commit API keys or `marginalia_data`; both are excluded by `.gitignore`.
+## Tests
+
+```bash
+python -m pytest -q
+```

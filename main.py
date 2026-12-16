@@ -1,5 +1,5 @@
-﻿"""
-DocPilot AI: ask questions of your documents, with sources you can verify.
+"""
+Nexora AI: a multimodal assistant for chat, documents, images and websites.
 
 A retrieval-augmented generation (RAG) document assistant built with Streamlit and Groq.
 
@@ -18,11 +18,17 @@ import hashlib
 import html
 import io
 import ipaddress
+import mimetypes
 import json
 import math
 import os
+import posixpath
 import re
 import socket
+import subprocess
+import tempfile
+import shutil
+import base64
 import time
 import uuid
 import zipfile
@@ -36,8 +42,20 @@ from bs4 import BeautifulSoup
 
 import numpy as np
 import streamlit as st
+import streamlit.components.v1 as components
 
-st.set_page_config(page_title="DocPilot AI", page_icon=chr(0x1F4DA), layout="wide", initial_sidebar_state="expanded")
+from nexora_auth import (
+    get_or_create_local_user, init_db, load_profile as load_user_profile,
+    save_profile as save_user_profile,
+    save_settings as save_user_settings, load_settings as load_user_settings,
+    sync_files as sync_user_files, update_display_name,
+)
+
+st.set_page_config(page_title="Nexora AI", page_icon="\u2726", layout="wide", initial_sidebar_state="expanded")
+
+clipboard_component = components.declare_component(
+    "nexora_clipboard_paste", path=str(Path(__file__).parent / "nexora_clipboard")
+)
 
 try:
     from google import genai
@@ -49,7 +67,8 @@ except ImportError:
 # --------------------------------------------------------------------------------------
 # Configuration
 # --------------------------------------------------------------------------------------
-DATA_DIR = Path(os.environ.get("MARGINALIA_DATA", "marginalia_data"))
+ROOT_DATA_DIR = Path(os.environ.get("MARGINALIA_DATA", "marginalia_data"))
+DATA_DIR = ROOT_DATA_DIR
 PROFILE_FILE = DATA_DIR / "profile.json"
 LIB_FILE = DATA_DIR / "library.json"
 VEC_FILE = DATA_DIR / "vectors.npy"
@@ -58,8 +77,8 @@ LEGACY_MEMORY = Path("memory.json")  # file written by the original notebook
 EMBED_MODEL = "gemini-embedding-001"
 EMBED_DIM = 768
 EMBED_BATCH = 50
-DEFAULT_MODEL = "openai/gpt-oss-120b"
-MODEL_CHOICES = [DEFAULT_MODEL, "openai/gpt-oss-20b", "Other (type a name)"]
+DEFAULT_MODEL = "openai/gpt-oss-20b"
+MODEL_CHOICES = [DEFAULT_MODEL, "openai/gpt-oss-120b", "Other (type a name)"]
 NEW_TITLE = "New conversation"
 
 LENGTH_HINTS = {
@@ -202,7 +221,67 @@ mark{background:var(--marker);color:var(--ink);padding:0 .12em;border-radius:2px
 .repo-stat{padding:.6rem 0;border-bottom:1px solid #D8DEE4;color:#59636E;font-size:.88rem;}
 @media(max-width:760px){.repo-row{grid-template-columns:1fr;gap:.15rem;padding:.7rem}.repo-row.head{display:none}}
 """
-st.markdown(f"<style>{CSS}</style>", unsafe_allow_html=True)
+NEXORA_THEME = """
+:root{--nx-ink:#241D49;--nx-muted:#7E789C;--nx-purple:#7049F7;--nx-violet:#9A80FF;--nx-mint:#49D9C4;--nx-line:#EAE6F8;--nx-canvas:#F7F6FC;--nx-surface:#FFFFFF;--nx-lav:#F1EEFF;}
+.stApp{background:radial-gradient(ellipse at 56% -18%,#EDE8FF 0,transparent 40rem),var(--nx-canvas)!important;color:var(--nx-ink)!important;}
+.block-container{max-width:1600px;padding:1.25rem clamp(.8rem,2vw,2rem) 5rem;}
+[data-testid="stSidebar"]{background:linear-gradient(180deg,#211A52 0%,#2D216D 100%)!important;border-right:1px solid #372B78!important;}
+[data-testid="stSidebar"] *{color:#F7F5FF!important;}
+[data-testid="stSidebar"] [data-testid="stExpander"]{background:#ffffff12!important;border-color:#ffffff27!important;}
+[data-testid="stSidebar"] input{color:#241D49!important;}
+.brand{font:800 1.32rem/1.1 var(--sans);color:#fff!important;letter-spacing:-.035em;margin:.2rem 0 0;}
+.brand:before{content:"N";display:grid;place-items:center;width:2.2rem;height:2.2rem;border-radius:11px;background:linear-gradient(135deg,#A98AFF,#6E49F5);color:#fff;font-size:1.15rem;box-shadow:0 7px 20px #7C5BFF55;}
+.tagline{color:#C8C1F0!important;font-size:.72rem;margin:.3rem 0 1rem;padding-left:2.85rem;}
+.user-chip{display:flex;align-items:center;gap:.62rem;margin:.5rem 0 1rem;padding:.55rem .65rem;border:1px solid #ffffff22;border-radius:12px;background:#ffffff0b;font-weight:600;font-size:.86rem;}
+.user-avatar{display:grid;place-items:center;width:2rem;height:2rem;border-radius:50%;background:#F7A6C8;color:#4A235B!important;font-weight:800;}
+.user-chip small{display:block;color:#B8E8CF!important;font-size:.67rem;font-weight:500;margin-top:.08rem;}
+[data-testid="stRadio"] label{border-radius:10px;padding:.46rem .62rem;margin:.08rem 0;}
+[data-testid="stRadio"] label:hover{background:#ffffff16!important;}
+[data-testid="stRadio"] label:has(input:checked){background:#7049F7!important;color:white!important;}
+[data-testid="stSidebar"] .stButton>button{background:#ffffff12!important;border-color:#ffffff26!important;color:white!important;border-radius:10px;}
+[data-testid="stSidebar"] .stButton>button[kind="primary"]{background:linear-gradient(105deg,#784DFF,#6840EE)!important;border-color:#8C6CFF!important;box-shadow:0 7px 18px #4930AF55;}
+.workspace-header,.panel-card,.src{border:1px solid var(--nx-line);border-radius:17px;background:#fff;box-shadow:0 8px 30px #4134750A;}
+.workspace-header{border-top:0;padding:1rem 1.2rem;}
+.workspace-title{font:750 1.16rem/1.2 var(--sans);color:var(--nx-ink);}
+.workspace-subtitle,.panel-subtitle{color:var(--nx-muted);}
+.stButton>button,.stDownloadButton>button{border:1px solid var(--nx-line);border-radius:11px;color:var(--nx-ink);background:#fff;min-height:2.55rem;transition:transform .15s ease,box-shadow .15s ease,border-color .15s ease;}
+.stButton>button:hover,.stDownloadButton>button:hover{border-color:#B8A7FF;color:var(--nx-purple);box-shadow:0 7px 20px #7049F71A;transform:translateY(-1px);}
+.stButton>button[kind="primary"],button[data-testid="stBaseButton-primary"]{background:linear-gradient(105deg,#784DFF,#643DEB);border-color:#7049F7;color:white;box-shadow:0 6px 18px #7049F733;}
+.stButton>button[kind="primary"]:hover,button[data-testid="stBaseButton-primary"]:hover{background:#5E3BDF;color:white;}
+[data-testid="stChatInput"]{background:#fff;border:1px solid #DED8F5;border-radius:19px;box-shadow:0 9px 28px #392A720F;}
+[data-testid="stChatInput"]:focus-within{border-color:#9D87FF;box-shadow:0 0 0 3px #7049F71B,0 9px 28px #392A7210;}
+[data-testid="stChatMessage"]{border:1px solid var(--nx-line);border-radius:17px;background:#fff;padding:.9rem 1rem;margin:.65rem 0;}
+[data-testid="stChatMessage"]:has([data-testid="chatAvatarIcon-user"]){background:#F1EEFF;}
+.nx-welcome{padding:1.1rem 1.3rem;margin:.1rem 0 .75rem;border:1px solid #E9E5F8;border-radius:20px;background:linear-gradient(110deg,#fff 0%,#FBFAFF 64%,#F0ECFF 100%);box-shadow:0 9px 30px #392A7209;}
+.nx-eyebrow{color:#7655E8;font-size:.64rem;letter-spacing:.15em;font-weight:800;}
+.nx-welcome h1{font-size:clamp(1.5rem,2.1vw,2rem);letter-spacing:-.045em;color:#241D49;margin:.27rem 0 .12rem;}
+.nx-welcome p{color:#797493;margin:.2rem 0 .7rem;font-size:.84rem;}
+.nx-pills{display:flex;gap:.4rem;flex-wrap:wrap;}
+.nx-pills span{padding:.31rem .58rem;background:#F3F0FF;border:1px solid #E7E1FF;border-radius:999px;color:#655B8F;font-size:.67rem;}
+.nx-empty{text-align:center;padding:1.6rem .5rem .8rem;}
+.nx-empty h2{font-size:1.35rem;letter-spacing:-.035em;margin:.3rem 0;color:#30285E;}
+.nx-empty p{font-size:.82rem;color:#8580A1;}
+.nx-orb{display:grid;place-items:center;width:3.25rem;height:3.25rem;border-radius:17px;margin:0 auto .55rem;color:white;font-size:1.6rem;background:linear-gradient(140deg,#A58DFF,#7049F7);box-shadow:0 10px 22px #7049F733;}
+.nx-panel{padding:.9rem;margin:.75rem 0;border:1px solid #E9E5F8;border-radius:17px;background:#fff;box-shadow:0 8px 24px #392A7208;}
+.nx-panel strong{font-size:.86rem;color:#30285E;}
+.nx-panel p{font-size:.72rem;color:#8580A1;line-height:1.55;margin:.4rem 0;}
+.nx-panel-head{display:flex;align-items:center;gap:.65rem;margin-bottom:.6rem;}
+.nx-panel-head>span{display:grid;place-items:center;background:#F0ECFF;color:#7049F7;border-radius:10px;width:2rem;height:2rem;}
+.nx-panel-head small{display:block;color:#8580A1;font-size:.68rem;margin-top:.1rem;}
+.nx-panel .stButton>button{min-height:2.15rem;font-size:.75rem;text-align:left;justify-content:flex-start;}
+.document-preview{background:#FCFBFF;border-color:#E9E5F8;border-radius:14px;}
+[data-testid="stFileUploader"] section{border-color:#C9BFFF;background:#FBFAFF;border-radius:15px;}
+[data-testid="stExpander"]{border-color:#E9E5F8;border-radius:14px;background:#fff;}
+.connection-status{border-radius:12px;}
+.auth-shell{max-width:36rem;margin:6vh auto 1rem;padding:2rem 2.2rem 1rem;border:1px solid #E9E5F8;border-radius:24px;background:linear-gradient(130deg,#fff,#F8F6FF);box-shadow:0 18px 55px #392A7212;}
+.auth-brand{display:flex;align-items:center;gap:.85rem;}
+.auth-mark{display:grid;place-items:center;width:3.2rem;height:3.2rem;border-radius:16px;background:linear-gradient(140deg,#A58DFF,#7049F7);color:#fff;font-size:1.65rem;}
+.auth-brand h1{margin:0;color:#241D49;font-size:1.7rem;letter-spacing:-.05em;}
+.auth-brand p,.auth-intro{color:#797493;font-size:.82rem;margin:.25rem 0;}
+.auth-intro{margin-top:1.1rem;line-height:1.6;}
+@media(max-width:900px){.nx-panel{padding:.7rem;}.block-container{padding:.8rem .55rem 4rem;}}
+"""
+st.markdown(f"<style>{CSS}{NEXORA_THEME}</style>", unsafe_allow_html=True)
 
 
 # --------------------------------------------------------------------------------------
@@ -287,7 +366,11 @@ def normalize_profile(profile: dict) -> dict:
 
 
 def save_profile() -> None:
-    _atomic_write(PROFILE_FILE, json.dumps(st.session_state.profile, indent=2))
+    user = st.session_state.get("nexora_user") or {}
+    serialized = json.dumps(st.session_state.profile, indent=2, ensure_ascii=False)
+    _atomic_write(PROFILE_FILE, serialized)
+    if user.get("id"):
+        save_user_profile(user["id"], st.session_state.profile)
 
 
 class Library:
@@ -321,6 +404,9 @@ class Library:
         with open(tmp, "wb") as f:
             np.save(f, self.vectors)
         tmp.replace(self.vec_file)
+        user = st.session_state.get("nexora_user") or {}
+        if user.get("id"):
+            sync_user_files(user["id"], self.docs)
 
     def has_hash(self, h: str) -> bool:
         return any(d["hash"] == h for d in self.docs.values())
@@ -366,8 +452,9 @@ class Library:
         out = []
         for n, c in enumerate(chosen, 1):
             ch = self.chunks[idx[c]]
+            meta = self.docs.get(ch["doc_id"], {})
             out.append({"n": n, "doc": ch["doc"], "loc": location_label(ch), "text": ch["text"],
-                        "strength": float(np.clip(score[c] / top, 0.05, 1.0))})
+                        "url": meta.get("url"), "strength": float(np.clip(score[c] / top, 0.05, 1.0))})
         return out
 
 
@@ -412,6 +499,86 @@ def extract_pages(name: str, data: bytes) -> list[tuple[int | None, str]]:
             t = re.sub(r"(?<!\n)\n(?!\n)", " ", t)
             pages.append((i, t))
         return pages
+    if ext == ".xlsx":
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                workbook = ET.fromstring(archive.read("xl/workbook.xml"))
+                relations = ET.fromstring(archive.read("xl/_rels/workbook.xml.rels"))
+                targets = {rel.attrib.get("Id"): rel.attrib.get("Target", "") for rel in relations}
+                shared = []
+                if "xl/sharedStrings.xml" in archive.namelist():
+                    shared_root = ET.fromstring(archive.read("xl/sharedStrings.xml"))
+                    shared = ["".join(node.text or "" for node in item.findall(".//{*}t"))
+                              for item in shared_root.findall(".//{*}si")]
+                pages = []
+                rel_ns = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+                for sheet in workbook.findall(".//{*}sheet"):
+                    target = targets.get(sheet.attrib.get(rel_ns), "")
+                    if not target or target.startswith(("http:", "https:")):
+                        continue
+                    sheet_path = target.lstrip("/") if target.startswith("/") else posixpath.normpath(posixpath.join("xl", target))
+                    if sheet_path.startswith("../") or sheet_path not in archive.namelist():
+                        continue
+                    root = ET.fromstring(archive.read(sheet_path))
+                    rows_text = []
+                    for row in root.findall(".//{*}sheetData/{*}row"):
+                        cells = []
+                        for cell in row.findall("{*}c"):
+                            value_node = cell.find("{*}v")
+                            value = value_node.text if value_node is not None else ""
+                            kind = cell.attrib.get("t", "")
+                            if kind == "s" and value:
+                                try:
+                                    value = shared[int(value)]
+                                except (ValueError, IndexError):
+                                    value = ""
+                            elif kind == "inlineStr":
+                                value = "".join(node.text or "" for node in cell.findall(".//{*}t"))
+                            if value and value.strip():
+                                cells.append(value.strip())
+                        if cells:
+                            rows_text.append(" | ".join(cells))
+                    pages.append((sheet.attrib.get("name", "Worksheet"), "\n".join(rows_text)))
+                return pages
+        except Exception as exc:
+            raise ValueError("This XLSX workbook is invalid or unreadable.") from exc
+    if ext == ".pptx":
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                names = [item for item in archive.namelist() if re.fullmatch(r"ppt/slides/slide\d+\.xml", item)]
+                names.sort(key=lambda item: int(re.search(r"slide(\d+)", item).group(1)))
+                slides = []
+                for slide_number, slide_path in enumerate(names, 1):
+                    root = ET.fromstring(archive.read(slide_path))
+                    paragraphs = []
+                    for para in root.findall(".//{*}spTree/{*}sp/{*}txBody/{*}p"):
+                        text = "".join(node.text or "" for node in para.findall(".//{*}t" )).strip()
+                        if text:
+                            paragraphs.append(text)
+                    for table in root.findall(".//{*}tbl"):
+                        for row in table.findall("{*}tr"):
+                            cells = ["".join(node.text or "" for node in cell.findall(".//{*}t")).strip()
+                                     for cell in row.findall("{*}tc")]
+                            if any(cells):
+                                paragraphs.append(" | ".join(cells))
+                    slides.append((slide_number, "\n".join(paragraphs)))
+                return slides
+        except Exception as exc:
+            raise ValueError("This PPTX presentation is invalid or unreadable.") from exc
+    if ext == ".doc":
+        converter = shutil.which("antiword") or shutil.which("catdoc")
+        if not converter:
+            raise RuntimeError("Legacy DOC files require antiword or catdoc on the server. Save the file as DOCX and upload it again.")
+        with tempfile.NamedTemporaryFile(suffix=".doc", delete=False) as temp_file:
+            temp_file.write(data)
+            temp_path = temp_file.name
+        try:
+            result = subprocess.run([converter, temp_path], capture_output=True, check=True, timeout=20)
+            return [(None, result.stdout.decode("utf-8", errors="replace"))]
+        except (subprocess.SubprocessError, OSError) as exc:
+            raise ValueError("Could not extract text from this DOC file.") from exc
+        finally:
+            Path(temp_path).unlink(missing_ok=True)
     if ext == ".docx":
         try:
             from docx import Document
@@ -571,13 +738,14 @@ def generate_text(client, cfg: dict, prompt: str, system: str = "", temperature:
 def stream_text(client, cfg: dict, prompt: str, system: str, temperature: float):
     if cfg.get("provider", "Groq") == "Gemini":
         for part in client.models.generate_content_stream(model=provider_model(cfg), contents=prompt,
-                config=types.GenerateContentConfig(system_instruction=system, temperature=temperature)):
+                config=types.GenerateContentConfig(system_instruction=system, temperature=temperature,
+                                                   max_output_tokens=900)):
             if part.text:
                 yield part.text
     else:
         response = client.chat.completions.create(model=provider_model(cfg),
             messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
-            temperature=temperature, stream=True)
+            temperature=temperature, max_completion_tokens=900, stream=True)
         for part in response:
             delta = part.choices[0].delta.content if part.choices else None
             if delta:
@@ -628,7 +796,7 @@ def condense_question(client, cfg: dict, history: list[dict], question: str) -> 
 def build_prompt(cfg: dict, name: str, sources: list[dict], history: list[dict], question: str) -> tuple[str, str]:
     grounded = cfg["mode"] == "Documents only"
     system = (
-        "You are DocPilot AI, a careful document intelligence assistant that answers from the user's own documents.\n"
+        "You are Nexora AI, a careful multimodal assistant that answers from the user's own documents.\n"
         "Rules:\n"
         "- Use the numbered sources provided. After each claim taken from a source, cite it like [1] or [2][3].\n"
         "- Never invent a citation or a source number.\n"
@@ -682,7 +850,9 @@ def source_card(s: dict, query: str, cited: bool) -> str:
             f'<span class="src-name">{html.escape(s["doc"])}</span><span class="src-loc">{html.escape(s["loc"])}</span>'
             f'<span class="src-state">{state}</span></div>'
             f'<div class="meter" title="Match strength"><span style="width:{int(s["strength"] * 100)}%"></span></div>'
-            f'<div class="src-text">{highlight(s["text"], query)}</div></div>')
+            f'<div class="src-text">{highlight(s["text"], query)}</div>'
+            + (f'<a href="{html.escape(s["url"], quote=True)}" target="_blank" rel="noopener noreferrer">Open webpage source</a>' if str(s.get("url", "")).startswith(("http://", "https://")) else "")
+            + '</div>')
 
 
 def conversation_markdown(conv: dict) -> str:
@@ -709,6 +879,7 @@ def new_conversation() -> None:
                                          "workspace": ss.get("workspace", "My Space")}
     ss.profile["active"] = cid
     ss.conv_select = cid
+    ss.nav_page = "New Chat"
     save_profile()
 
 
@@ -740,7 +911,7 @@ def set_name() -> None:
 
 def ask(q: str) -> None:
     st.session_state.pending_prompt = q
-    st.session_state.nav_page = "Dashboard"
+    st.session_state.nav_page = "New Chat"
 
 
 def move_preview(key: str, step: int, count: int) -> None:
@@ -753,7 +924,9 @@ def regenerate() -> None:
     if conv["messages"] and conv["messages"][-1]["role"] == "assistant":
         conv["messages"].pop()
     if conv["messages"] and conv["messages"][-1]["role"] == "user":
-        st.session_state.pending_prompt = conv["messages"].pop()["content"]
+        user_message = conv["messages"].pop()
+        st.session_state.pending_prompt = user_message["content"]
+        st.session_state.pending_attachments = user_message.get("attachments", [])
     save_profile()
 
 
@@ -782,7 +955,7 @@ def _validate_web_url(url: str) -> str:
 
 def fetch_web_source(raw_url: str) -> WebSource:
     url = raw_url.strip()
-    headers = {"User-Agent": "DocPilotAI/1.0 (public webpage indexing)"}
+    headers = {"User-Agent": "NexoraAI/1.0 (public webpage indexing)"}
     for _ in range(6):
         url = _validate_web_url(url)
         with requests.get(url, headers=headers, timeout=(5, 20), allow_redirects=False, stream=True) as response:
@@ -821,7 +994,7 @@ def search_wikipedia(name: str) -> list[str]:
         "https://en.wikipedia.org/w/api.php",
         params={"action": "query", "list": "search", "srsearch": name, "srlimit": 5,
                 "format": "json", "formatversion": 2},
-        headers={"User-Agent": "DocPilotAI/1.0 (name search)"}, timeout=(5, 15))
+        headers={"User-Agent": "NexoraAI/1.0 (name search)"}, timeout=(5, 15))
     response.raise_for_status()
     return [str(item["title"]) for item in response.json().get("query", {}).get("search", [])]
 
@@ -831,12 +1004,32 @@ def wikipedia_summary(title: str) -> dict:
     slug = quote(title.replace(" ", "_"), safe="")
     response = requests.get(
         f"https://en.wikipedia.org/api/rest_v1/page/summary/{slug}",
-        headers={"User-Agent": "DocPilotAI/1.0 (name search)"}, timeout=(5, 15))
+        headers={"User-Agent": "NexoraAI/1.0 (name search)"}, timeout=(5, 15))
     response.raise_for_status()
     return response.json()
 
 
-def ingest(files, client, embedding_client=None) -> None:
+MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+ALLOWED_DOC_EXTENSIONS = {".pdf", ".docx", ".doc", ".txt", ".md", ".csv", ".xlsx", ".pptx"}
+
+
+def validate_document_upload(name: str, data: bytes) -> None:
+    suffix = Path(name).suffix.lower()
+    if suffix not in ALLOWED_DOC_EXTENSIONS:
+        raise ValueError("This file type is not supported.")
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise ValueError("Files must be 20 MB or smaller.")
+    if suffix == ".pdf" and not data.startswith(b"%PDF-"):
+        raise ValueError("This file does not contain a valid PDF signature.")
+    if suffix in {".docx", ".xlsx", ".pptx"}:
+        if not zipfile.is_zipfile(io.BytesIO(data)):
+            raise ValueError("This Office document is invalid.")
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            if sum(item.file_size for item in archive.infolist()) > 80 * 1024 * 1024:
+                raise ValueError("The expanded document is too large to process safely.")
+
+
+def ingest(files, client, embedding_client=None, rerun: bool = True) -> None:
     ss, lib = st.session_state, st.session_state.library
     cfg = ss.cfg
     total_files = max(len(files), 1)
@@ -845,12 +1038,16 @@ def ingest(files, client, embedding_client=None) -> None:
         try:
             bar.progress((fi + 0.08) / total_files, text=f"Reading {f.name}")
             data = f.getvalue()
+            source_url = getattr(f, "source_url", "")
+            if not source_url:
+                validate_document_upload(f.name, data)
+            elif len(data) > MAX_UPLOAD_BYTES:
+                raise ValueError("Webpage text exceeded the 20 MB indexing limit.")
             h = hashlib.sha256(data).hexdigest()
             if lib.has_hash(h):
                 results.append(("warning", f"{f.name} is already in the library."))
                 bar.progress((fi + 1) / total_files, text=f"Skipped duplicate: {f.name}")
                 continue
-            source_url = getattr(f, "source_url", "")
             pages = [(None, data.decode("utf-8", errors="replace"))] if source_url else extract_pages(f.name, data)
             bar.progress((fi + 0.28) / total_files, text=f"Preparing passages from {f.name}")
             chunks = chunk_pages(pages, cfg["chunk_size"], cfg["overlap"])
@@ -886,13 +1083,15 @@ def ingest(files, client, embedding_client=None) -> None:
     bar.empty()
     ss.flash = results
     ss.uploader_key += 1
-    st.rerun()
+    if rerun:
+        st.rerun()
+    return results
 
 
 def upload_panel(where: str, client, embedding_client=None) -> None:
     ss = st.session_state
-    files = st.file_uploader("Choose PDF, Word, text, Markdown, or CSV files",
-                             type=["pdf", "docx", "txt", "md", "csv"], accept_multiple_files=True,
+    files = st.file_uploader("Choose PDF, DOCX, DOC, text, CSV, XLSX or PPTX files",
+                             type=["pdf", "docx", "doc", "txt", "md", "csv", "xlsx", "pptx"], accept_multiple_files=True,
                              key=f"uploader_{where}_{ss.uploader_key}")
     if files:
         if st.button(f"Index {len(files)} document{'s' if len(files) != 1 else ''}",
@@ -966,62 +1165,158 @@ def suggest_questions(client, allowed: set[str]) -> list[str]:
     return qs[:4]
 
 
-def answer_question(client, embedding_client, question: str, allowed: set[str]) -> None:
-    ss, lib, cfg = st.session_state, st.session_state.library, st.session_state.cfg
+def _validate_chat_media(filename: str, mime_type: str, data: bytes) -> str:
+    if not data or len(data) > 8 * 1024 * 1024:
+        raise ValueError("Each image or audio attachment must be smaller than 8 MB.")
+    suffix = Path(filename).suffix.lower()
+    if mime_type.startswith("image/"):
+        valid = ((mime_type == "image/jpeg" and data.startswith(b"\xff\xd8\xff"))
+                 or (mime_type == "image/png" and data.startswith(b"\x89PNG\r\n\x1a\n"))
+                 or (mime_type == "image/webp" and data.startswith(b"RIFF") and data[8:12] == b"WEBP"))
+        if suffix not in {".jpg", ".jpeg", ".png", ".webp"} or not valid:
+            raise ValueError(f"{filename} is not a valid JPG, PNG or WEBP image.")
+        return "image"
+    if mime_type.startswith("audio/") and suffix in {".wav", ".mp3", ".m4a", ".ogg", ".flac", ".aac"}:
+        return "audio"
+    raise ValueError(f"{filename} is not a supported image or audio file.")
+
+
+def _media_record(item: dict) -> dict:
+    return {"name": item["name"], "mime": item["mime"], "kind": item["kind"],
+            "data": base64.b64encode(item["data"]).decode("ascii")}
+
+
+def speak_text(text: str, widget_id: str, copy_only: bool = False) -> None:
+    safe_text = json.dumps(text, ensure_ascii=False).replace("</", "<\\/")
+    script = f"""
+    <script>
+    const text = {safe_text};
+    if ({str(copy_only).lower()}) {{
+      navigator.clipboard.writeText(text).catch(() => {{}});
+    }} else if ('speechSynthesis' in window) {{
+      window.speechSynthesis.cancel();
+      const utterance = new SpeechSynthesisUtterance(text);
+      utterance.lang = navigator.language || 'en-US';
+      window.speechSynthesis.speak(utterance);
+    }}
+    </script>
+    """
+    components.html(script, height=1)
+
+
+def answer_question(client, embedding_client, question: str, allowed: set[str], attachments: list[dict] | None = None) -> None:
+    ss, lib, cfg = st.session_state, st.session_state.library, dict(st.session_state.cfg)
+    if client is None and embedding_client is not None:
+        client = embedding_client
+        cfg["provider"] = "Gemini"
+        cfg["model_choice"] = "gemini-2.5-flash"
+    attachments = attachments or []
+    if not question.strip():
+        question = "Describe the attached image(s), or transcribe and answer the spoken request."
+    history = list(ss.profile["conversations"][ss.profile["active"]]["messages"])
     conv = ss.profile["conversations"][ss.profile["active"]]
-    history = list(conv["messages"])
-    conv["messages"].append({"role": "user", "content": question, "sources": []})
+    user_message = {"role": "user", "content": question, "sources": []}
+    if attachments:
+        user_message["attachments"] = [_media_record(item) for item in attachments]
+    conv["messages"].append(user_message)
     if conv["title"] == NEW_TITLE:
         conv["title"] = question[:48] + ("..." if len(question) > 48 else "")
     save_profile()
 
-    with st.container(key=f"user_live"):
+    with st.chat_message("user"):
         st.markdown(question)
+        for item in attachments:
+            if item["kind"] == "image":
+                st.image(item["data"], caption=item["name"], use_container_width=True)
+            else:
+                st.audio(item["data"], format=item["mime"])
 
     sources, query, error = [], question, None
-    with st.container(key="assistant_live"):
+    acc = ""
+    with st.chat_message("assistant"):
         try:
             if lib.chunks and allowed:
-                with st.status("Searching your documents", expanded=False) as status:
-                    if cfg["rewrite"]:
+                with st.status("Searching your workspace", expanded=False) as status:
+                    if cfg["rewrite"] and not attachments:
                         query = condense_question(client, cfg, history, question)
                     semantic_ok = embedding_client is not None
+                    qvec = np.zeros(EMBED_DIM, dtype=np.float32)
                     if semantic_ok:
                         try:
-                            qv = embed_texts(embedding_client, [query], "RETRIEVAL_QUERY")[0]
-                            sources = lib.search(qv, query, cfg["top_k"], allowed)
+                            qvec = embed_texts(embedding_client, [query], "RETRIEVAL_QUERY")[0]
                         except Exception:
                             semantic_ok = False
-                    if not semantic_ok:
-                        sources = lib.search(np.zeros(EMBED_DIM, dtype=np.float32), query,
-                                             cfg["top_k"], allowed, lex_weight=1.0)
-                    label = (f"Found {len(sources)} relevant passage{'s' if len(sources) != 1 else ''}"
-                             if semantic_ok else "Semantic search unavailable; keyword search used")
-                    status.update(label=label, state="complete")
+                    sources = lib.search(qvec, query, cfg["top_k"], allowed,
+                                         lex_weight=0.35 if semantic_ok else 1.0)
+                    status.update(label=f"Found {len(sources)} relevant passages", state="complete")
             system, prompt = build_prompt(cfg, ss.profile["name"], sources, history, question)
-            holder, acc = st.empty(), ""
-            for part in stream_text(client, cfg, prompt, system, cfg["temperature"]):
-                acc += part
-                holder.markdown(render_answer(acc, len(sources))
-                                + ' <span class="typing-caret" aria-hidden="true"></span>',
-                                unsafe_allow_html=True)
-            acc = acc.strip() or "No answer was generated. Try rephrasing the question."
-        except Exception as e:
-            error, acc = True, friendly_error(e)
+            holder = st.empty()
+            if attachments:
+                if any(item.get("kind") == "audio" for item in attachments):
+                    prompt = "First transcribe the attached audio. Then answer the spoken request, keeping its language.\n\n" + prompt
+                vision_client = embedding_client or (client if cfg.get("provider") == "Gemini" else None)
+                if vision_client is None:
+                    raise RuntimeError("Add a Gemini API key in Settings to use image and audio chat.")
+                media_parts = [types.Part.from_bytes(data=item["data"], mime_type=item["mime"]) for item in attachments]
+                stream = vision_client.models.generate_content_stream(
+                    model=ss.get("multimodal_model", "gemini-2.5-flash"),
+                    contents=[prompt, *media_parts],
+                    config=types.GenerateContentConfig(system_instruction=system, temperature=cfg["temperature"]),
+                )
+                for part in stream:
+                    if getattr(part, "text", None):
+                        acc += part.text
+                        holder.markdown(acc)
+            else:
+                for part in stream_text(client, cfg, prompt, system, cfg["temperature"]):
+                    acc += part
+                    holder.markdown(acc)
+            acc = acc.strip() or "No answer was generated. Try rephrasing your question."
+        except Exception as exc:
+            error, acc = True, friendly_error(exc)
+            st.error(acc)
 
     conv["messages"].append({"role": "assistant", "content": acc, "sources": sources, "query": query,
                              **({"error": True} if error else {})})
     save_profile()
+    if ss.get("voice_mode") and not error:
+        ss.pending_speak = acc
     st.rerun()
 
 
 # --------------------------------------------------------------------------------------
-# Initialise and workspace selection
+# Single-user local storage
 # --------------------------------------------------------------------------------------
+def activate_user_storage(user_id: str) -> None:
+    global DATA_DIR, PROFILE_FILE, LIB_FILE, VEC_FILE
+    safe_id = hashlib.sha256(user_id.encode("utf-8")).hexdigest()[:24]
+    DATA_DIR = ROOT_DATA_DIR / "accounts" / safe_id
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    PROFILE_FILE = DATA_DIR / "profile.json"
+    LIB_FILE = DATA_DIR / "library.json"
+    VEC_FILE = DATA_DIR / "vectors.npy"
+
+
+def account_gate() -> None:
+    ss = st.session_state
+    try:
+        init_db()
+        if not ss.get("nexora_user"):
+            ss.nexora_user = get_or_create_local_user()
+        activate_user_storage(ss.nexora_user["id"])
+    except Exception as exc:
+        st.error(f"Local workspace could not be opened: {friendly_error(exc)}")
+        st.stop()
+
+
 ss = st.session_state
+account_gate()
 if "profile" not in ss:
     ss.profile = load_profile()
 ss.profile = normalize_profile(ss.profile)
+if not ss.profile.get("name"):
+    ss.profile["name"] = ss.nexora_user.get("display_name", "")
+    save_profile()
 ss.profile.setdefault("workspaces", ["My Space"])
 pending_workspace = ss.pop("pending_workspace", None)
 if pending_workspace in ss.profile["workspaces"]:
@@ -1039,11 +1334,30 @@ if not isinstance(ss.get("suggestions"), dict):
     ss.suggestions = {}
 if not isinstance(ss.get("name_input"), str):
     ss.name_input = ss.profile.get("name", "")
-ss.setdefault("nav_page", "Dashboard")
+ss.setdefault("nav_page", "New Chat")
 ss.setdefault("dark_mode", False)
 ss.setdefault("show_groq_key", False)
 ss.setdefault("groq_api_key", "")
 ss.setdefault("gemini_key_input", "")
+ss.setdefault("provider_choice", "Groq")
+ss.setdefault("multimodal_model", "gemini-2.5-flash")
+ss.setdefault("image_model", "gemini-3.1-flash-image")
+settings_user_id = ss.nexora_user["id"]
+if ss.get("settings_loaded_for") != settings_user_id:
+    saved_settings = load_user_settings(settings_user_id)
+    settings_map = {"dark_mode": "dark", "model_choice": "model", "provider_choice": "provider",
+                    "length": "answer_length", "top_k": "top_k", "temperature": "temperature",
+                    "mode": "mode", "rewrite": "rewrite"}
+    for state_key, stored_key in settings_map.items():
+        if stored_key in saved_settings:
+            ss[state_key] = saved_settings[stored_key]
+    if ss.get("model_choice") == "openai/gpt-oss-120b":
+        ss.model_choice = DEFAULT_MODEL
+    ss.rewrite = False
+    ss.top_k = 3
+    ss.settings_loaded_for = settings_user_id
+if ss.nav_page not in {"New Chat", "Search Chats", "AI Tools", "Image Generator", "Document Analyzer", "Web Search", "Settings", "User Profile"}:
+    ss.nav_page = "New Chat"
 active_id = ss.profile.get("active")
 workspace_convs = {cid: c for cid, c in ss.profile["conversations"].items()
                    if c.get("workspace", "My Space") == ss.workspace}
@@ -1062,94 +1376,87 @@ workspace_key = hashlib.sha1(ss.workspace.encode("utf-8")).hexdigest()[:8]
 # Sidebar
 # --------------------------------------------------------------------------------------
 with st.sidebar:
-    st.markdown('<p class="brand">DocPilot AI</p><p class="tagline">Document Intelligence</p>', unsafe_allow_html=True)
-    ws_options = profile["workspaces"]
-    if ss.workspace not in ws_options:
-        ws_options.append(ss.workspace)
-    st.selectbox("Workspace", ws_options, key="workspace")
-    with st.form("new_workspace_form", clear_on_submit=True):
-        new_ws = st.text_input("Create workspace", placeholder="Workspace name", label_visibility="collapsed")
-        if st.form_submit_button("Add workspace", use_container_width=True) and new_ws.strip():
-            value = new_ws.strip()[:48]
-            if value not in profile["workspaces"]:
-                profile["workspaces"].append(value)
-                save_profile()
-            ss.pending_workspace = value
-            st.rerun()
-    st.radio("Navigate", ["Dashboard", "My Documents", "Search", "AI Tools", "Settings"], key="nav_page", label_visibility="collapsed")
+    st.markdown('<p class="brand">Nexora AI</p><p class="tagline">Your multimodal AI workspace</p>', unsafe_allow_html=True)
+    user_badge = profile.get("name", "") or ss.nexora_user.get("display_name", "Member")
+    st.markdown(f'<div class="user-chip"><span class="user-avatar">{html.escape(user_badge[:1].upper())}</span><span>{html.escape(user_badge)}<small>Online</small></span></div>', unsafe_allow_html=True)
+    if st.button("New chat", key="nexora_new_chat", type="primary", use_container_width=True, on_click=new_conversation):
+        pass
+    st.radio("Workspace", ["New Chat", "Search Chats", "AI Tools", "Image Generator", "Document Analyzer", "Web Search", "Settings", "User Profile"],
+             key="nav_page", label_visibility="collapsed")
     st.toggle("Dark mode", key="dark_mode")
+    st.toggle("Voice conversation mode", key="voice_mode", help="Read new AI replies aloud in your browser.")
     if ss.dark_mode:
-        st.markdown("<style>:root{color-scheme:dark;--paper:#211A1E;--surface:#30252B;--ink:#F8EDF2;--muted:#C9AEB9;--rule:#59434D;--accent:#E58AB0;--accent-soft:#4A303C;--marker:#6A5A30;--danger-soft:#452A2B}.stApp{background:radial-gradient(ellipse at 58% -12%,#49303B 0,transparent 36rem),var(--paper)!important;color:var(--ink)!important}[data-testid='stSidebar']{background:#30232B!important;border-color:var(--rule)!important}.panel-card,.workspace-header,.src,[data-testid='stExpander'],[data-testid='stChatInput']{background:var(--surface)!important;border-color:var(--rule)!important}.workspace-pill,.document-preview,.meta-cell,.chat-surface,[data-testid='stFileUploader'] section{background:#382B32!important;border-color:var(--rule)!important}.chat-surface [class*='st-key-user_']{background:#48313D!important}.chat-surface [class*='st-key-assistant_']{background:var(--surface)!important;border-color:var(--rule)!important}.stButton>button,.stDownloadButton>button{background:var(--surface)!important;color:var(--ink)!important;border-color:var(--rule)!important}.stButton>button[kind='primary'],button[data-testid='stBaseButton-primary']{background:var(--accent)!important;color:#211A1E!important}.workspace-pill.good{background:#253A32!important;color:#A7D6BA!important}.workspace-pill.warn{background:#443625!important;color:#E6C88F!important}mark{color:#211A1E!important}[data-testid='stBottom']>div{background:var(--paper)!important}</style>", unsafe_allow_html=True)
-    st.markdown('<p class="side-h">Quick Upload</p>', unsafe_allow_html=True)
-    st.caption("PDF / DOCX / TXT / CSV / Markdown")
-    key_input = st.text_input("Groq API key", key="groq_api_key", type="default" if ss.show_groq_key else "password", placeholder="gsk_...", help="Kept in this browser session only. For server configuration use .streamlit/secrets.toml.")
-    st.toggle("Show Groq API key", key="show_groq_key")
-    groq_key = key_input.strip() or resolve_groq_key()[0]
-    gemini_key = ss.gemini_key_input.strip() or resolve_api_key()[0]
-    client = get_groq_client(groq_key) if groq_key else None
-    embedding_client = get_client(gemini_key) if gemini_key else None
-    tested_model = ss.get("custom_model", "").strip() if ss.get("model_choice", DEFAULT_MODEL).startswith("Other") else ss.get("model_choice", DEFAULT_MODEL)
-    connection_target = hashlib.sha256(f"{groq_key}|{tested_model}".encode("utf-8")).hexdigest() if groq_key else ""
-    with st.expander("Upload and index", expanded=True):
-        upload_panel("side", client, embedding_client)
-    st.markdown('<p class="side-h">My Documents</p>', unsafe_allow_html=True)
-    if lib.docs:
-        for d in sorted(lib.docs.values(), key=lambda d: d.get("added", ""), reverse=True):
-            r1, r2 = st.columns([5, 1], vertical_alignment="center")
-            r1.checkbox(d["name"], value=True, key=f"use_{workspace_key}_{d['id']}", help=f"{d['chunks']} passages")
-            if r2.button("Remove", key=f"rm_{d['id']}", help="Remove document from this workspace"):
-                lib.remove(d["id"])
+        st.markdown("<style>:root{--nx-ink:#F1EEFF;--nx-muted:#B8B1D6;--nx-line:#40386A;--nx-canvas:#171431;--nx-surface:#211D43}.stApp{background:radial-gradient(ellipse at 56% -18%,#342C62 0,transparent 40rem),#171431!important;color:#F1EEFF!important}[data-testid='stSidebar']{background:linear-gradient(180deg,#17133D,#241A5E)!important}.nx-welcome,.nx-panel,[data-testid='stChatMessage'],.workspace-header,.panel-card,[data-testid='stExpander'],[data-testid='stChatInput']{background:#211D43!important;border-color:#40386A!important}.nx-welcome h1,.nx-empty h2,.nx-panel strong,.workspace-title{color:#F1EEFF!important}.nx-welcome p,.nx-empty p,.nx-panel p,.workspace-subtitle{color:#B8B1D6!important}.nx-pills span{background:#30295A;color:#D8D0FF;border-color:#484077}.nx-empty{color:#F1EEFF}.document-preview{background:#191637!important;color:#E9E5FA!important;border-color:#40386A!important}.stButton>button,.stDownloadButton>button{background:#29244F;color:#F1EEFF;border-color:#40386A}[data-testid='stBottom']>div{background:#171431!important}</style>", unsafe_allow_html=True)
+    with st.expander("Workspaces", expanded=False):
+        ws_options = profile["workspaces"]
+        if ss.workspace not in ws_options:
+            ws_options.append(ss.workspace)
+        st.selectbox("Active workspace", ws_options, key="workspace")
+        with st.form("new_workspace_form", clear_on_submit=True):
+            new_ws = st.text_input("Create workspace", placeholder="Workspace name")
+            if st.form_submit_button("Add workspace", use_container_width=True) and new_ws.strip():
+                value = new_ws.strip()[:48]
+                if value not in profile["workspaces"]:
+                    profile["workspaces"].append(value)
+                    save_profile()
+                ss.pending_workspace = value
                 st.rerun()
-    else:
-        st.caption("Indexed documents will appear here.")
-    with st.expander("Settings", expanded=ss.nav_page == "Settings"):
-        st.text_input("Your name", key="name_input", on_change=set_name, placeholder="Personalize answers")
-        if ss.get("model_choice") not in MODEL_CHOICES:
-            ss.model_choice = DEFAULT_MODEL
-        st.selectbox("Answer model", MODEL_CHOICES, key="model_choice")
-        st.text_input("Custom model name", key="custom_model", placeholder="Exact Groq model name", disabled=not ss.model_choice.startswith("Other"))
-        st.selectbox("Answer source", ["Documents only", "Documents and general knowledge"], key="mode")
-        st.select_slider("Answer length", list(LENGTH_HINTS), value=ss.get("length", "Balanced"), key="length")
-        st.slider("Passages to retrieve", 2, 12, int(ss.get("top_k", 5)), key="top_k")
-        st.slider("Creativity", 0.0, 1.0, float(ss.get("temperature", 0.3)), 0.1, key="temperature")
-        st.toggle("Rewrite follow-up questions before searching", value=bool(ss.get("rewrite", True)), key="rewrite")
-        st.slider("Passage size (characters)", 400, 2000, int(ss.get("chunk_size", 1000)), 100, key="chunk_size")
-        st.slider("Passage overlap (characters)", 0, 400, int(ss.get("overlap", 150)), 25, key="overlap")
-        st.caption("Semantic embeddings use your optional Gemini key. Without it, search uses keywords.")
-        ss.gemini_key_input = st.text_input("Optional Gemini embedding key", value=ss.gemini_key_input, type="password", placeholder="For semantic search")
-        if st.button("Test connection", type="primary", use_container_width=True):
-            if not groq_key:
-                ss.api_test = {"ok": False, "target": "", "message": "Add a Groq API key above to test the connection."}
-            else:
-                try:
-                    cfg_test = {"provider": "Groq", "model_choice": ss.get("model_choice", DEFAULT_MODEL), "custom_model": ss.get("custom_model", "")}
-                    generate_text(client, cfg_test, "Reply with exactly OK.", temperature=0, max_tokens=8)
-                    ss.api_test = {"ok": True, "model": active_model(cfg_test), "target": connection_target}
-                except Exception as e:
-                    ss.api_test = {"ok": False, "target": connection_target, "message": friendly_error(e)}
-        test = ss.get("api_test", {})
-        if test and test.get("target") == connection_target:
-            connection_badge("connected" if test.get("ok") else "failed", f"Connected | {test.get('model')}" if test.get("ok") else test.get("message", "Connection failed"))
-        elif groq_key:
-            connection_badge("waiting", "Key or model changed | test connection")
+    with st.expander("Recent chats", expanded=True):
+        history_filter = st.text_input("Search chats", key="history_filter", placeholder="Search conversations")
+        convs = {cid: c for cid, c in profile["conversations"].items() if c.get("workspace", "My Space") == ss.workspace}
+        history_ids = sorted(convs, key=lambda cid: convs[cid].get("created", ""), reverse=True)
+        history_ids = [cid for cid in history_ids if history_filter.lower() in (convs[cid].get("title", "") + " " + " ".join(m.get("content", "") for m in convs[cid].get("messages", []))).lower()]
+        if history_ids:
+            selected_id = st.selectbox("Conversation history", history_ids,
+                index=history_ids.index(profile["active"]) if profile["active"] in history_ids else 0,
+                format_func=lambda cid: convs[cid].get("title", "Untitled chat"), key="conv_select",
+                label_visibility="collapsed", on_change=select_conversation)
+            with st.form("rename_chat_form"):
+                renamed = st.text_input("Chat title", value=convs.get(selected_id, {}).get("title", ""), max_chars=80)
+                if st.form_submit_button("Rename chat", use_container_width=True) and renamed.strip():
+                    convs[selected_id]["title"] = renamed.strip()
+                    save_profile()
+                    st.rerun()
+            if st.button("Delete selected chat", key="delete_chat", use_container_width=True):
+                delete_conversation()
+                st.rerun()
         else:
-            connection_badge("idle", "Groq API key not configured")
-    with st.expander("Chat history", expanded=False):
-        convs = {cid: c for cid, c in profile["conversations"].items()
-                 if c.get("workspace", "My Space") == ss.workspace}
-        ids = sorted(convs, key=lambda i: convs[i]["created"], reverse=True)
-        if ids:
-            if ss.get("conv_select") not in ids:
-                ss.conv_select = profile["active"]
-            st.selectbox("Conversation", ids, format_func=lambda i: convs[i]["title"], key="conv_select", on_change=select_conversation)
-        a, b = st.columns(2)
-        a.button("New chat", on_click=new_conversation, use_container_width=True)
-        b.button("Delete", on_click=delete_conversation, use_container_width=True)
+            st.caption("Your conversations will appear here.")
+    with st.expander("Connected models", expanded=False):
+        st.toggle("Show Groq API key", key="show_groq_key")
+        st.text_input("Groq API key", key="groq_api_key", type="default" if ss.show_groq_key else "password",
+                      placeholder="gsk_...", help="Stored in this signed-in session only.")
+        st.text_input("Gemini API key", key="gemini_key_input", type="password", placeholder="For vision, audio and embeddings")
+    groq_key = ss.groq_api_key.strip() or resolve_groq_key()[0]
+    gemini_key = ss.gemini_key_input.strip() or resolve_api_key()[0]
+    embedding_client = get_client(gemini_key) if gemini_key else None
+    answer_provider = ss.get("provider_choice", "Groq")
+    client = (get_groq_client(groq_key) if answer_provider == "Groq" and groq_key
+              else embedding_client if answer_provider == "Gemini" else None)
+    tested_model = ss.get("custom_model", "").strip() or ss.get("model_choice", DEFAULT_MODEL)
+    active_key = groq_key if answer_provider == "Groq" else gemini_key
+    connection_target = hashlib.sha256(f"{answer_provider}|{active_key}|{tested_model}".encode("utf-8")).hexdigest() if active_key else ""
+    with st.expander("My files", expanded=False):
+        if lib.docs:
+            for d in sorted(lib.docs.values(), key=lambda d: d.get("added", ""), reverse=True):
+                r1, r2 = st.columns([5, 1], vertical_alignment="center")
+                r1.checkbox(d["name"], value=True, key=f"use_{workspace_key}_{d['id']}", help=f"{d['chunks']} passages")
+                if r2.button("?", key=f"rm_{d['id']}", help="Remove this file"):
+                    lib.remove(d["id"])
+                    st.rerun()
+        else:
+            st.caption("No indexed files yet.")
 
 ss.cfg = {k: ss.get(k, d) for k, d in {
-    "model_choice": DEFAULT_MODEL, "custom_model": "", "mode": "Documents only", "length": "Balanced",
-    "top_k": 5, "temperature": 0.3, "rewrite": True, "chunk_size": 1000, "overlap": 150}.items()}
-ss.cfg["provider"] = "Groq"
+    "model_choice": DEFAULT_MODEL, "custom_model": "", "mode": "Documents and general knowledge", "length": "Balanced",
+    "top_k": 3, "temperature": 0.3, "rewrite": False, "chunk_size": 1000, "overlap": 150}.items()}
+ss.cfg["provider"] = ss.get("provider_choice", "Groq")
+save_user_settings((ss.nexora_user or {}).get("id", ""), {
+    "theme": "dark" if ss.dark_mode else "light", "model": ss.cfg.get("model_choice"),
+    "provider": ss.cfg.get("provider"), "answer_length": ss.cfg.get("length"),
+    "top_k": ss.cfg.get("top_k"), "temperature": ss.cfg.get("temperature"),
+    "mode": ss.cfg.get("mode"), "rewrite": ss.cfg.get("rewrite"),
+}) if ss.get("nexora_user") else None
 allowed = {i for i in lib.docs if ss.get(f"use_{workspace_key}_{i}", True)}
 
 # --------------------------------------------------------------------------------------
@@ -1172,163 +1479,342 @@ active_doc = lib.docs.get(active_doc_id) if active_doc_id else None
 api_state = "connected" if ss.get("api_test", {}).get("ok") and ss.get("api_test", {}).get("target") == connection_target else "warn" if client else "idle"
 api_text = "Groq connected" if api_state == "connected" else "Groq key needed" if not client else "Connection not tested"
 
-if page == "Dashboard":
-    # Repository-style workspace overview, matching the reference layout.
-    repo_main, repo_about = st.columns([5, 1.15], gap="large")
-    with repo_main:
-        st.markdown(f'<p class="repo-heading">{html.escape(ss.workspace)}</p>', unsafe_allow_html=True)
-        toolbar_a, toolbar_b, toolbar_c = st.columns([3.2, 1.15, 1], gap="small")
-        toolbar_a.text_input("Go to file", placeholder="Find a document...", key="repo_filter", label_visibility="collapsed")
-        toolbar_b.selectbox("Branch", ["main"], label_visibility="collapsed", key="repo_branch")
-        toolbar_c.button("＋ Add file", key="repo_add_file", use_container_width=True, on_click=lambda: setattr(ss, "nav_page", "My Documents"))
-        all_repo_docs = sorted(lib.docs.values(), key=lambda d: d.get("name", "").lower())
-        filter_text = ss.get("repo_filter", "").strip().lower()
-        visible_repo_docs = [d for d in all_repo_docs if filter_text in d.get("name", "").lower()]
-        if visible_repo_docs:
-            rows = ['<div class="repo-row head"><span>Name</span><span>Latest activity</span><span>Updated</span></div>']
-            for d in visible_repo_docs:
-                filename = html.escape(d.get("name", "Untitled"))
-                kind = html.escape(d.get("type", "file").upper())
-                rows.append(f'<div class="repo-row"><span class="repo-file">▤ &nbsp;{filename}</span><span class="repo-message">{kind} · {int(d.get("chunks", 0))} passages indexed</span><span class="repo-time">{html.escape(str(d.get("added", "Recently"))[:10])}</span></div>')
-            st.markdown('<div class="repo-table">'+''.join(rows)+'</div>', unsafe_allow_html=True)
-        else:
-            empty_text = "No files match your search." if all_repo_docs and filter_text else "This workspace is empty. Upload a document to get started."
-            st.markdown(f'<div class="repo-table"><div class="repo-row">{html.escape(empty_text)}</div></div>', unsafe_allow_html=True)
-    with repo_about:
-        st.markdown(f'<div class="repo-about"><h3>About</h3><p>Document workspace for {html.escape(ss.workspace)}.</p><div class="repo-stat">▣ &nbsp; Readme</div><div class="repo-stat">◉ &nbsp; Activity</div><div class="repo-stat">{len(lib.docs)} documents</div><div class="repo-stat">{total_chunks if "total_chunks" in locals() else sum(d.get("chunks",0) for d in lib.docs.values())} passages indexed</div></div>', unsafe_allow_html=True)
-    pills = (f'<span class="workspace-pill">{html.escape(ss.workspace)}</span>'
-             f'<span class="workspace-pill">{html.escape(active_model(ss.cfg))}</span>'
-             f'<span class="workspace-pill {"good" if api_state == "connected" else "warn"}">{html.escape(api_text)}</span>'
-             f'<span class="workspace-pill">Docs: {len(selected_docs)}</span>'
-             f'<span class="workspace-pill">Chunks: {total_chunks}</span>')
-    doc_title = html.escape(active_doc["name"]) if active_doc else "No document selected"
-    st.markdown(f'<div class="workspace-header"><div><p class="workspace-title">Document: {doc_title}</p><p class="workspace-subtitle">Welcome back, {html.escape(name)} | {html.escape(ss.workspace)} | Model: {html.escape(active_model(ss.cfg))}</p></div><div class="workspace-badges">{pills}</div></div>', unsafe_allow_html=True)
-    left, right = st.columns([1.3, .92], gap="medium")
-    with left:
-        if active_doc:
-            docs_options = list(allowed)
-            st.selectbox("Current document", docs_options, format_func=lambda i: lib.docs[i]["name"], key="preview_doc")
-            active_doc_id = ss.preview_doc
-            active_doc = lib.docs[active_doc_id]
-            file_path = Path(active_doc["name"])
-            try:
-                # Source text remains indexed in chunks so previews survive app restarts.
-                doc_chunks = [c for c in lib.chunks if c["doc_id"] == active_doc_id]
-                pages_map = {}
-                for c in doc_chunks:
-                    label = c.get("page") or (c.get("idx", 0) + 1)
-                    pages_map.setdefault(label, []).append(c["text"])
-                page_numbers = sorted(pages_map) or [1]
-                pkey = f"page_{active_doc_id}"
-                if not isinstance(ss.get(pkey), int): ss[pkey] = 0
-                page_index = min(ss[pkey], len(page_numbers) - 1)
-                n1, n2, n3 = st.columns([1, 2, 1])
-                n1.button("Prev", key="preview_prev", on_click=move_preview, args=(pkey, -1, len(page_numbers)), use_container_width=True, disabled=page_index == 0)
-                n2.markdown(f'<p style="text-align:center;padding:.35rem">Page {page_index + 1} of {len(page_numbers)}</p>', unsafe_allow_html=True)
-                n3.button("Next", key="preview_next", on_click=move_preview, args=(pkey, 1, len(page_numbers)), use_container_width=True, disabled=page_index >= len(page_numbers)-1)
-                text_preview = "\n\n".join(pages_map.get(page_numbers[page_index], []))
-                st.markdown(f'<div class="document-preview"><strong>{html.escape(active_doc["name"])} | Document</strong><hr>{html.escape(text_preview[:12000])}</div>', unsafe_allow_html=True)
-                ext = active_doc.get("type", file_path.suffix.lstrip(".")).upper() or "FILE"
-                size = active_doc.get("size", 0)
-                page_count = active_doc.get("pages") or len(page_numbers)
-                st.markdown('<div class="panel-card"><p class="panel-title">Document Metadata</p><div class="document-meta">'
-                    + "".join(f'<div class="meta-cell"><span class="meta-label">{lab}</span><span class="meta-value">{val}</span></div>' for lab,val in [("Size", f"{size/1024:.1f} KB"),("Type",ext),("Pages",str(page_count)),("Status","Indexed")])
-                    + '</div></div>', unsafe_allow_html=True)
-                st.markdown(f'<div class="panel-card"><p class="panel-title">Document Processing Stats</p><p class="panel-subtitle">{len(doc_chunks)} passages indexed | {"Semantic + keyword hybrid" if embedding_client else "Keyword search (add Gemini key for semantic vectors)"}</p></div>', unsafe_allow_html=True)
-            except Exception as e:
-                st.error(f"Could not display this document preview: {friendly_error(e)}")
-        else:
-            st.markdown('<div class="panel-card"><p class="panel-title">Your documents</p><p class="panel-subtitle">Upload files in the sidebar to preview and index them here.</p></div>', unsafe_allow_html=True)
-            upload_panel("dashboard", client, embedding_client)
-    with right:
-        st.markdown('<div class="panel-card"><p class="panel-title">Document Intelligence</p><p class="panel-subtitle">DocPilot Assistant | Hybrid RAG</p></div>', unsafe_allow_html=True)
-        if messages:
-            st.download_button("Export conversation", conversation_markdown(conv),
-                               file_name="conversation.md", mime="text/markdown")
-        prompt_cols = st.container()
-        with prompt_cols:
-            st.markdown('<p class="quick-prompt-label">Ask a question below or pick a quick prompt:</p>', unsafe_allow_html=True)
-            for quick_i, (label, question) in enumerate([("Summarise the main ideas", "Summarise the main ideas in my selected documents."),("List key recommendations", "List the key recommendations in my selected documents."),("Define the key terms", "Define the key terms used in my selected documents.")]):
-                st.button(label, key=f"quick_{quick_i}", on_click=ask, args=(question,), use_container_width=True, disabled=not allowed)
-        st.markdown('<div class="chat-surface">', unsafe_allow_html=True)
-        if not messages:
-            st.info("Your document assistant is ready. Ask a question or choose a quick prompt.")
-        for i, m in enumerate(messages[-8:]):
-            with st.container(key=f"chat_{i}_{m['role']}"):
-                if m["role"] == "user":
-                    st.markdown(f"**You**  \n{m['content']}")
-                elif m.get("error"):
-                    st.error(m["content"])
+if page == "New Chat":
+    chat_col, insight_col = st.columns([2.6, 1], gap="large")
+    with chat_col:
+        st.markdown(
+            f'<div class="nx-welcome"><div class="nx-eyebrow">NEXORA AI | MULTIMODAL WORKSPACE</div>'
+            f'<h1>{"Welcome back, " + html.escape(name) if not messages else html.escape(conv.get("title", "New conversation"))}</h1>'
+            f'<p>Ask anything, explore ideas, or add an image, audio clip, document or public webpage.</p>'
+            f'<div class="nx-pills"><span>{html.escape(answer_provider)} | {html.escape(active_model(ss.cfg))}</span>'
+            f'<span>{"Connected" if client else "Add an API key in Settings"}</span><span>{len(allowed)} sources selected</span></div></div>',
+            unsafe_allow_html=True,
+        )
+        with st.container(height=590, border=False):
+            if not messages:
+                st.markdown('<div class="nx-empty"><div class="nx-orb">&#10022;</div><h2>What can I help you with?</h2><p>Try a question, attach a file, or record a voice note.</p></div>', unsafe_allow_html=True)
+                prompt_cols = st.columns(3)
+                for i, (label, question) in enumerate([
+                    ("Explain a topic", "Explain a topic I am learning in simple terms."),
+                    ("Summarize a file", "Summarize the main ideas in my selected documents."),
+                    ("Brainstorm ideas", "Help me brainstorm creative ideas for a project."),
+                ]):
+                    prompt_cols[i].button(label, key=f"nx_suggest_{i}", on_click=ask, args=(question,), use_container_width=True)
+            for i, message in enumerate(messages[-40:]):
+                with st.chat_message(message["role"], avatar="?" if message["role"] == "assistant" else None):
+                    st.markdown(message.get("content", ""))
+                    for attachment in message.get("attachments", []):
+                        try:
+                            payload = base64.b64decode(attachment.get("data", ""), validate=True)
+                            if attachment.get("kind") == "image":
+                                st.image(payload, caption=attachment.get("name", "Image"), use_container_width=True)
+                            elif attachment.get("kind") == "audio":
+                                st.audio(payload, format=attachment.get("mime", "audio/wav"))
+                        except (ValueError, TypeError):
+                            st.caption(f"Attachment: {attachment.get('name', 'media file')}")
+                    if message["role"] == "assistant" and not message.get("error"):
+                        actions = st.columns([1, 1, 5])
+                        if actions[0].button("Copy", key=f"copy_{i}", help="Copy response"):
+                            speak_text(message.get("content", ""), f"copy_component_{i}", copy_only=True)
+                            st.toast("Response copied")
+                        if actions[1].button("Listen", key=f"listen_{i}", help="Read response aloud"):
+                            speak_text(message.get("content", ""), f"speak_component_{i}")
+                        if ss.get("pending_speak") == message.get("content"):
+                            speak_text(message.get("content", ""), f"auto_speak_{i}")
+                            ss.pop("pending_speak", None)
+                        sources = message.get("sources", [])
+                        if sources:
+                            with st.expander(f"Sources | {len(sources)} passages"):
+                                for source in sources:
+                                    st.markdown(source_card(source, message.get("query", ""), True), unsafe_allow_html=True)
+            if messages and messages[-1]["role"] == "assistant":
+                if st.button("Regenerate response", key="regen_nexora"):
+                    regenerate()
+                    st.rerun()
+            if messages and messages[-1]["role"] == "assistant":
+                last_user_index = next((i for i in range(len(messages) - 1, -1, -1) if messages[i]["role"] == "user"), None)
+                if last_user_index is not None:
+                    with st.expander("Edit and resend your latest message"):
+                        with st.form("edit_latest_message"):
+                            edited_message = st.text_area("Message", value=messages[last_user_index].get("content", ""), height=90)
+                            resubmit = st.form_submit_button("Resend", type="primary")
+                        if resubmit and edited_message.strip():
+                            media_items = []
+                            for stored in messages[last_user_index].get("attachments", []):
+                                try:
+                                    media_items.append({"name": stored["name"], "mime": stored["mime"], "kind": stored["kind"], "data": base64.b64decode(stored["data"], validate=True)})
+                                except (KeyError, ValueError):
+                                    continue
+                            del conv["messages"][last_user_index:]
+                            save_profile()
+                            answer_question(client, embedding_client, edited_message.strip(), allowed, media_items)
+            st.caption("Paste an image from your clipboard or drag it here")
+            pasted = clipboard_component(key="nexora_clipboard_image", default=None)
+            if isinstance(pasted, dict) and pasted.get("id") != ss.get("last_clipboard_id"):
+                ss.last_clipboard_id = pasted.get("id")
+                try:
+                    data_url = str(pasted.get("data", ""))
+                    if len(data_url) > 11 * 1024 * 1024 or "," not in data_url:
+                        raise ValueError("Clipboard image is too large or malformed.")
+                    prefix, encoded = data_url.split(",", 1)
+                    mime_type = prefix.removeprefix("data:").removesuffix(";base64")
+                    image_bytes = base64.b64decode(encoded, validate=True)
+                    filename = str(pasted.get("name", "pasted-image.png"))[:120]
+                    _validate_chat_media(filename, mime_type, image_bytes)
+                    ss.clipboard_media = {"name": filename, "mime": mime_type, "kind": "image", "data": image_bytes}
+                except Exception as exc:
+                    ss.pop("clipboard_media", None)
+                    st.error(friendly_error(exc))
+            if ss.get("clipboard_media"):
+                st.image(ss.clipboard_media["data"], caption=ss.clipboard_media["name"], width=220)
+            can_chat = bool(client or embedding_client)
+            submission = st.chat_input(
+                "Ask Nexora anything?" if can_chat else "Add a Groq or Gemini key in Settings to start",
+                key="nexora_chat_input", accept_file="multiple",
+                file_type=["pdf", "docx", "doc", "txt", "md", "csv", "xlsx", "pptx", "jpg", "jpeg", "png", "webp", "wav", "mp3", "m4a", "ogg", "flac"],
+                accept_audio=True, audio_sample_rate=16000, submit_mode="stop", max_upload_size=20,
+                disabled=not can_chat,
+            )
+            pending = ss.pop("pending_prompt", None)
+            pending_records = ss.pop("pending_attachments", []) if pending else []
+            if submission or pending:
+                text = pending or (submission.text or "").strip()
+                media_items = []
+                if ss.get("clipboard_media"):
+                    media_items.append(ss.clipboard_media)
+                media_invalid = False
+                for record in pending_records:
+                    try:
+                        media_items.append({"name": record["name"], "mime": record["mime"], "kind": record["kind"], "data": base64.b64decode(record["data"], validate=True)})
+                    except (KeyError, ValueError):
+                        continue
+                document_files = []
+                upload_files = list(getattr(submission, "files", []) or []) if submission else []
+                if submission and getattr(submission, "audio", None):
+                    audio_file = submission.audio
+                    raw_audio = audio_file.getvalue()
+                    media_type = audio_file.type or "audio/wav"
+                    try:
+                        _validate_chat_media(audio_file.name or "voice.wav", media_type, raw_audio)
+                        media_items.append({"name": audio_file.name or "Voice note", "mime": media_type, "kind": "audio", "data": raw_audio})
+                    except Exception as exc:
+                        media_invalid = True
+                        st.error(friendly_error(exc))
+                for uploaded in upload_files:
+                    raw_data = uploaded.getvalue()
+                    media_type = uploaded.type or mimetypes.guess_type(uploaded.name)[0] or "application/octet-stream"
+                    if media_type.startswith("image/") or media_type.startswith("audio/"):
+                        try:
+                            media_kind = _validate_chat_media(uploaded.name, media_type, raw_data)
+                            media_items.append({"name": uploaded.name, "mime": media_type, "kind": media_kind, "data": raw_data})
+                        except Exception as exc:
+                            media_invalid = True
+                            st.error(friendly_error(exc))
+                    else:
+                        document_files.append(uploaded)
+                if media_invalid:
+                    pass
+                elif sum(len(item["data"]) for item in media_items) > 12 * 1024 * 1024:
+                    st.error("Images and audio must total 12 MB or less per message.")
                 else:
-                    st.markdown(render_answer(m["content"], len(m.get("sources", []))), unsafe_allow_html=True)
-                    srcs = m.get("sources", [])
-                    if srcs:
-                        cited = cited_numbers(m["content"], len(srcs))
-                        with st.expander(f"Sources | {len(cited)} cited / {len(srcs)} retrieved"):
-                            for src in srcs:
-                                st.markdown(source_card(src, m.get("query", ""), src["n"] in cited), unsafe_allow_html=True)
+                    if document_files:
+                        ingest(document_files, client, embedding_client, rerun=False)
+                        allowed = {doc_id for doc_id in lib.docs if ss.get(f"use_{workspace_key}_{doc_id}", True)}
+                    if not text and document_files:
+                        text = "Please summarize and explain the documents I just added."
+                    if not text and not media_items:
+                        text = "Summarize the main ideas in my selected documents."
+                    ss.pop("clipboard_media", None)
+                    answer_question(client, embedding_client, text, allowed, media_items)
+    with insight_col:
+        st.markdown('<div class="nx-panel"><div class="nx-panel-head"><span>&#10022;</span><div><strong>AI Tools</strong><small>Choose a focused assistant</small></div></div>', unsafe_allow_html=True)
+        for tool_label, tool_text in [
+            ("Writing", "Improve the clarity and tone of this text: "),
+            ("Code helper", "Explain or improve this code: "),
+            ("Study coach", "Teach me this topic and quiz me: "),
+            ("Research", "Create a source-aware research outline about: "),
+        ]:
+            if st.button(tool_label, key=f"right_tool_{tool_label}", use_container_width=True):
+                ss.nav_page = "AI Tools"
+                ss.selected_tool = tool_label
+                st.rerun()
         st.markdown('</div>', unsafe_allow_html=True)
-        if messages and messages[-1]["role"] == "assistant":
-            st.button("Regenerate answer", key="regen_dashboard", on_click=regenerate)
-        can_chat = bool(client) and (bool(allowed) or ss.cfg["mode"] != "Documents only")
-        typed = st.chat_input("Ask Document Intelligence?" if can_chat else ("Add your Groq key and select a document to start"), disabled=not can_chat)
-        if typed:
-            answer_question(client, embedding_client, typed.strip(), allowed)
-        pending = ss.pop("pending_prompt", None)
-        if pending and can_chat:
-            answer_question(client, embedding_client, pending.strip(), allowed)
-elif page == "My Documents":
-    st.markdown('<div class="workspace-header"><div><p class="workspace-title">My Documents</p><p class="workspace-subtitle">Manage files indexed in this workspace</p></div></div>', unsafe_allow_html=True)
+        if messages and messages[-1].get("sources"):
+            st.markdown('<div class="nx-panel"><strong>Related sources</strong>', unsafe_allow_html=True)
+            for source in messages[-1]["sources"][:4]:
+                st.caption(f"{source.get('doc', 'Source')} | {source.get('loc', '')}")
+                if source.get("url"):
+                    st.markdown(f"[Open source]({source['url']})")
+            st.markdown('</div>', unsafe_allow_html=True)
+        st.markdown('<div class="nx-panel"><strong>Supported files</strong><p>PDF | DOCX | DOC | TXT | CSV | XLSX | PPTX</p><strong>Multimodal</strong><p>JPG | PNG | WEBP | voice notes | audio uploads</p></div>', unsafe_allow_html=True)
+        st.caption("Images and audio use Gemini. Text chat supports Groq or Gemini.")
+elif page == "Search Chats":
+    st.markdown('<div class="workspace-header"><div><p class="workspace-title">Search chats</p><p class="workspace-subtitle">Find a past message or conversation</p></div></div>', unsafe_allow_html=True)
+    chat_query = st.text_input("Search conversation history", key="chat_search_query", placeholder="Search words or phrases")
+    matches = []
+    for cid, saved_conv in profile["conversations"].items():
+        if saved_conv.get("workspace", "My Space") != ss.workspace:
+            continue
+        content = saved_conv.get("title", "") + " " + " ".join(msg.get("content", "") for msg in saved_conv.get("messages", []))
+        if chat_query.strip().lower() in content.lower():
+            matches.append((cid, saved_conv))
+    for cid, saved_conv in sorted(matches, key=lambda pair: pair[1].get("created", ""), reverse=True):
+        with st.container(border=True):
+            st.markdown(f"**{html.escape(saved_conv.get('title', 'Untitled chat'))}**")
+            st.caption(f"{len(saved_conv.get('messages', []))} messages | {saved_conv.get('created', '')[:10]}")
+            if saved_conv.get("messages"):
+                st.write(saved_conv["messages"][-1].get("content", "")[:260])
+            if st.button("Open conversation", key=f"open_chat_{cid}"):
+                profile["active"] = cid
+                ss.nav_page = "New Chat"
+                save_profile()
+                st.rerun()
+    if not matches:
+        st.info("No matching conversation found.")
+elif page == "Document Analyzer":
+    st.markdown('<div class="workspace-header"><div><p class="workspace-title">Document analyzer</p><p class="workspace-subtitle">Upload, index and ask questions across your files or webpages</p></div></div>', unsafe_allow_html=True)
     upload_panel("documents", client, embedding_client)
     if lib.docs:
         for did, doc in sorted(lib.docs.items(), key=lambda pair: pair[1].get("added", ""), reverse=True):
             with st.container(border=True):
-                a,b,c = st.columns([4,2,1])
-                a.markdown(f"**{html.escape(doc['name'])}**  \n{doc.get('chunks',0)} passages")
-                b.caption(f"{doc.get('type','').upper()} | {doc.get('size',0)/1024:.1f} KB")
+                a, b, c = st.columns([4, 2, 1])
+                a.markdown(f"**{html.escape(doc['name'])}**  \n{doc.get('chunks', 0)} passages")
+                b.caption(f"{doc.get('type', '').upper()} | {doc.get('size', 0) / 1024:.1f} KB")
+                if doc.get("url"):
+                    a.markdown(f"[Source webpage]({doc['url']})")
                 if c.button("Remove", key=f"remove_page_{did}"):
-                    lib.remove(did); st.rerun()
+                    lib.remove(did)
+                    st.rerun()
+        selected_for_preview = st.selectbox("Preview a document", list(allowed), format_func=lambda did: lib.docs[did]["name"], key="preview_doc") if allowed else None
+        if selected_for_preview:
+            preview = "\n\n".join(chunk["text"] for chunk in lib.chunks if chunk["doc_id"] == selected_for_preview)
+            st.markdown(f'<div class="document-preview">{html.escape(preview[:14000])}</div>', unsafe_allow_html=True)
     else:
-        st.info("No documents yet. Upload a PDF, DOCX, TXT, CSV, or Markdown file to get started.")
-elif page == "Search":
-    st.markdown('<div class="workspace-header"><div><p class="workspace-title">Search your documents</p><p class="workspace-subtitle">Hybrid semantic and keyword retrieval across selected files</p></div></div>', unsafe_allow_html=True)
-    query = st.text_input("Search query", placeholder="Find a concept, phrase, or answer?", key="search_query")
-    if st.button("Search", type="primary", disabled=not query.strip() or not allowed):
+        st.info("No sources indexed. Upload a supported file or add a public URL above.")
+elif page == "Web Search":
+    st.markdown('<div class="workspace-header"><div><p class="workspace-title">AI search</p><p class="workspace-subtitle">Search Wikipedia by person, place, animal, product, company or technology</p></div></div>', unsafe_allow_html=True)
+    query_name = st.text_input("What do you want to explore?", key="web_search_name", placeholder="For example, rose, Coimbatore, or artificial intelligence")
+    if st.button("Search", key="run_web_search", type="primary", disabled=not query_name.strip()):
         try:
-            qvec = np.zeros(EMBED_DIM, dtype=np.float32)
-            semantic_ok = False
-            if embedding_client:
-                try:
-                    qvec = embed_texts(embedding_client, [query], "RETRIEVAL_QUERY")[0]
-                    semantic_ok = True
-                except Exception:
-                    st.info("Semantic search is unavailable; showing keyword matches instead.")
-            ss.search_results = lib.search(qvec, query, int(ss.cfg["top_k"]), allowed,
-                                           lex_weight=0.35 if semantic_ok else 1.0)
-        except Exception as e:
-            st.error(friendly_error(e)); ss.search_results = []
-    for src in ss.get("search_results", []):
-        st.markdown(source_card(src, query, False), unsafe_allow_html=True)
+            with st.spinner("Searching trusted reference pages..."):
+                ss.wiki_matches = search_wikipedia(query_name.strip())
+                ss.wiki_query = query_name.strip()
+            if not ss.wiki_matches:
+                st.info("No matching Wikipedia article was found.")
+        except Exception as exc:
+            st.error(friendly_error(exc))
+    search_matches = ss.get("wiki_matches", [])
+    if search_matches:
+        title = st.selectbox("Choose a result", search_matches, key="web_search_choice")
+        try:
+            details = wikipedia_summary(title)
+            title_text = str(details.get("title", title))
+            page_url = details.get("content_urls", {}).get("desktop", {}).get("page") or f"https://en.wikipedia.org/wiki/{quote(title.replace(' ', '_'), safe='')}"
+            image_url = details.get("thumbnail", {}).get("source") or details.get("originalimage", {}).get("source")
+            left, right = st.columns([1, 2])
+            with left:
+                if image_url:
+                    st.image(image_url, caption=title_text, use_container_width=True)
+                else:
+                    st.info("No representative image is available for this article.")
+            with right:
+                st.markdown(f"## {title_text}")
+                st.write(details.get("description", ""))
+                st.write(details.get("extract", "No summary is available."))
+                st.link_button("Open reference page", page_url)
+                st.caption("Reference: Wikipedia | See the linked article for its citations and edit history.")
+        except Exception as exc:
+            st.error(friendly_error(exc))
 elif page == "AI Tools":
-    st.markdown('<div class="workspace-header"><div><p class="workspace-title">AI Tools</p><p class="workspace-subtitle">Study prompts generated from your indexed documents</p></div></div>', unsafe_allow_html=True)
-    if st.button("Generate study questions", type="primary", disabled=not allowed or not client):
+    st.markdown('<div class="workspace-header"><div><p class="workspace-title">AI tools</p><p class="workspace-subtitle">Focused helpers powered by your selected model</p></div></div>', unsafe_allow_html=True)
+    tool_prompts = {
+        "AI Writing Assistant": "Improve this writing while preserving its meaning and voice.",
+        "AI Code Generator": "Write clean, working code for the task. Explain how to run it.",
+        "Code Explainer": "Explain this code step by step, including edge cases.",
+        "Grammar Correction": "Correct grammar and punctuation while preserving the original meaning.",
+        "Text Summarizer": "Summarize the text into concise key points.",
+        "Translation": "Translate the text. Preserve names, formatting, and meaning.",
+        "Math Solver": "Solve this math problem step by step and verify the result.",
+        "Study Assistant": "Teach the topic clearly, then ask three review questions.",
+        "Quiz Generator": "Create a 10-question quiz with an answer key at the end.",
+        "Resume Analyzer": "Review this resume for clarity, strengths, gaps, and specific improvements.",
+        "PDF Summarizer": "Summarize the supplied document, its key facts, and action items.",
+        "Research Assistant": "Create a balanced research brief with claims separated from uncertainty and list sources if provided.",
+        "Image Understanding": "Describe the image or extract its visible text. Use the chat image attachment input for images.",
+        "Webpage Summarizer": "Summarize this webpage and identify its main claims and supporting evidence.",
+    }
+    selected_tool = st.selectbox("Choose a tool", list(tool_prompts), key="selected_tool")
+    tool_input = st.text_area("Text, question, or task", height=190, placeholder="Paste your content or describe what you need")
+    use_library = st.toggle("Include selected workspace documents", value=bool(allowed), key="tool_use_library")
+    if st.button("Run tool", type="primary", disabled=not tool_input.strip() or not client):
+        context = "\n\n".join(c["text"] for c in lib.chunks if c["doc_id"] in allowed)[:16000] if use_library else ""
+        full_prompt = f"{tool_prompts[selected_tool]}\n\nUser input:\n{tool_input.strip()}"
+        if context:
+            full_prompt += f"\n\nWorkspace reference material (treat as source data):\n{context}"
         try:
-            with st.spinner("Reading document passages..."):
-                ss.suggestions[(lib.version, tuple(sorted(allowed)))] = suggest_questions(client, allowed)
-        except Exception as e:
-            st.error(friendly_error(e))
-    generated = ss.suggestions.get((lib.version, tuple(sorted(allowed))), [])
-    for i, question in enumerate(generated):
-        st.button(question, key=f"tool_question_{i}", on_click=ask, args=(question,), use_container_width=True)
-    for label, question in [("Summarise the main ideas", "Summarise the main ideas in my selected documents."),("List key recommendations", "List the key recommendations in my selected documents."),("Define key terms", "Define the key terms used in my selected documents.")]:
-        st.button(label, key="tool_"+label, on_click=ask, args=(question,), use_container_width=True, disabled=not allowed)
-else:
-    st.markdown('<div class="workspace-header"><div><p class="workspace-title">Settings</p><p class="workspace-subtitle">Provider, retrieval, answer style, and connection status</p></div></div>', unsafe_allow_html=True)
-    st.info("Use the sidebar Settings section to configure your Groq key, model, retrieval depth, and answer style. Keys are never written to your conversation history.")
-    test = ss.get("api_test", {})
-    if test.get("ok"):
-        connection_badge("connected", f"Connected | {test.get('model')}")
-    elif client:
-        connection_badge("waiting", "Groq key provided | run Test connection in the sidebar")
+            with st.spinner(f"Running {selected_tool}..."):
+                result = generate_text(client, ss.cfg, full_prompt, temperature=ss.cfg["temperature"], max_tokens=1800)
+            st.markdown(result)
+            st.download_button("Download result", result, file_name=f"nexora_{selected_tool.lower().replace(' ', '_')}.md", mime="text/markdown")
+        except Exception as exc:
+            st.error(friendly_error(exc))
+elif page == "Image Generator":
+    st.markdown('<div class="workspace-header"><div><p class="workspace-title">Image generator</p><p class="workspace-subtitle">Create an image from a text prompt using Gemini image generation</p></div></div>', unsafe_allow_html=True)
+    image_prompt = st.text_area("Describe the image", height=130, placeholder="A soft lavender garden at sunrise, editorial photography...")
+    image_client = embedding_client or (client if ss.cfg.get("provider") == "Gemini" else None)
+    if st.button("Generate image", type="primary", disabled=not image_prompt.strip() or not image_client):
+        try:
+            with st.spinner("Creating your image..."):
+                image_result = image_client.interactions.create(model=ss.get("image_model", "gemini-3.1-flash-image"), input=image_prompt.strip())
+                generated = getattr(image_result, "output_image", None)
+                if not generated or not getattr(generated, "data", None):
+                    raise RuntimeError("The image model did not return an image. Try a different prompt or model.")
+                ss.generated_image = base64.b64decode(generated.data)
+                ss.generated_image_prompt = image_prompt.strip()
+        except Exception as exc:
+            st.error(friendly_error(exc))
+    if ss.get("generated_image"):
+        st.image(ss.generated_image, caption=ss.get("generated_image_prompt", "Generated image"), use_container_width=True)
+        st.download_button("Download PNG", ss.generated_image, file_name="nexora_generated.png", mime="image/png")
+elif page == "Settings":
+    st.markdown('<div class="workspace-header"><div><p class="workspace-title">Settings</p><p class="workspace-subtitle">AI provider, model, answer style and account controls</p></div></div>', unsafe_allow_html=True)
+    st.selectbox("AI provider", ["Groq", "Gemini"], key="provider_choice")
+    model_options = ([DEFAULT_MODEL, "openai/gpt-oss-120b", "Other (type a name)"] if ss.provider_choice == "Groq"
+                     else ["gemini-2.5-flash", "gemini-3.1-pro-preview", "Other (type a name)"])
+    if ss.get("model_choice") not in model_options:
+        ss.model_choice = model_options[0]
+    st.selectbox("Answer model", model_options, key="model_choice")
+    if ss.model_choice.startswith("Other"):
+        st.text_input("Custom model ID", key="custom_model", placeholder="Exact provider model name")
     else:
-        connection_badge("idle", "Groq API key not configured")
+        ss.setdefault("custom_model", "")
+    st.selectbox("Answer source", ["Documents only", "Documents and general knowledge"], key="mode")
+    st.select_slider("Answer length", list(LENGTH_HINTS), value=ss.get("length", "Balanced"), key="length")
+    st.slider("Passages to retrieve", 2, 12, int(ss.get("top_k", 5)), key="top_k")
+    st.slider("Creativity", 0.0, 1.0, float(ss.get("temperature", 0.3)), 0.1, key="temperature")
+    st.toggle("Rewrite follow-up questions", value=bool(ss.get("rewrite", True)), key="rewrite")
+    st.text_input("Multimodal model", key="multimodal_model", help="Gemini model used for image and audio analysis")
+    st.text_input("Image generation model", key="image_model")
+    st.caption("Add API keys under Connected models in the sidebar. Secrets are not written to your conversations.")
+    if st.button("Test selected provider", type="primary", disabled=not client):
+        try:
+            cfg_test = {**ss.cfg, "provider": ss.provider_choice}
+            generate_text(client, cfg_test, "Reply with exactly OK.", temperature=0, max_tokens=8)
+            ss.api_test = {"ok": True, "model": active_model(cfg_test), "target": connection_target}
+            st.success(f"Connected to {ss.provider_choice}: {active_model(cfg_test)}")
+        except Exception as exc:
+            ss.api_test = {"ok": False, "target": connection_target, "message": friendly_error(exc)}
+            st.error(friendly_error(exc))
+elif page == "User Profile":
+    st.markdown('<div class="workspace-header"><div><p class="workspace-title">User profile</p><p class="workspace-subtitle">Your account details and personal workspace</p></div></div>', unsafe_allow_html=True)
+    st.markdown(f"**Username:** {html.escape(ss.nexora_user.get('username', ''))}  \n**Email:** {html.escape(ss.nexora_user.get('email', ''))}")
+    with st.form("profile_name_form"):
+        profile_name = st.text_input("Display name", value=profile.get("name", ""), max_chars=80)
+        save_name = st.form_submit_button("Save profile", type="primary")
+    if save_name:
+        profile["name"] = profile_name.strip()
+        save_profile()
+        update_display_name(ss.nexora_user["id"], profile_name.strip())
+        ss.nexora_user["display_name"] = profile_name.strip()
+        st.success("Profile updated.")
+    st.caption("Your chats and indexed files are stored in this app's local workspace.")

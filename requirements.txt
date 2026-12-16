@@ -1,4 +1,4 @@
-streamlit>=1.40
+streamlit>=1.53
 google-genai
 numpy
 pypdf
@@ -6,3 +6,4 @@ python-docx
 requests
 beautifulsoup4
 groq
+Pillow

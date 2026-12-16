@@ -3,3 +3,4 @@
 marginalia_data/
 __pycache__/
 *.py[cod]
+nexora.sqlite3
